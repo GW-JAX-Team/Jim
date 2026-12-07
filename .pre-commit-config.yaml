@@ -37,7 +37,7 @@ repos:
         types_or: [python, pyi]
 
   - repo: https://github.com/astral-sh/ty-pre-commit
-    rev: v0.0.114
+    rev: v1.2.0
     hooks:
       - id: ty
         args: ["--locked"]

@@ -192,6 +192,9 @@ def test_flowmc_parallel_tempering_tempers_only_the_likelihood(monkeypatch):
 
     tempered = captured["resources"]["tempered_logpdf"]
     x = jnp.array([0.2, 0.7])
+    np.testing.assert_allclose(
+        captured["resources"]["logpdf"](x, {}), log_likelihood_fn(x) + log_prior_fn(x)
+    )
     # The exchange step tempers this value, so it must be the likelihood alone.
     np.testing.assert_allclose(tempered(x, {}), log_likelihood_fn(x))
     for temperature in (1.0, 2.0):

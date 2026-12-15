@@ -198,8 +198,8 @@ class FlowMCParallelTemperingConfig(BaseModel):
 
     model_config = {"extra": "forbid", "allow_inf_nan": False}
 
-    n_temperatures: int = Field(default=5, ge=1, strict=True)
-    max_temperature: float = Field(default=10.0, gt=0.0)
+    n_temperatures: int = Field(default=5, ge=2, strict=True)
+    max_temperature: float = Field(default=10.0, ge=1.0)
     n_tempered_steps: int = Field(default=5, ge=1, strict=True)
 
 
@@ -314,7 +314,7 @@ class FlowMCConfig(BaseSamplerConfig[Literal["flowmc"]], _CheckpointMixin):
 
     learning_rate: float = Field(default=1e-3, gt=0.0)
     batch_size: int = Field(default=10000, ge=1, strict=True)
-    n_max_examples: int = Field(default=30000, ge=1, strict=True)
+    n_max_examples: int = Field(default=30000, ge=2, strict=True)
     history_window: int = Field(default=100, ge=1, strict=True)
 
     # chain_batch_size=0 means "full batch" (flowMC's off sentinel), not a lower bound of 1.

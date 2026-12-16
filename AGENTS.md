@@ -14,7 +14,7 @@ Apply the rules to the code you write or change; leave other code alone unless a
   - docs: `uv run --group doc python docs/gen_api.py`, then `uv run --group doc zensical serve -f _zensical_build.toml`
 - When you change dependencies, run `uv lock`.
 - **Required:** every package that `src/` imports is declared in `pyproject.toml`.
-- Write commit messages as Conventional Commits (`fix(scope): subject`), one logical change per commit.
+- Write each commit message as one Conventional Commits line (`fix(scope): subject`), with no body; one logical change per commit.
 
 ## Making a change
 
@@ -60,7 +60,7 @@ Apply the rules to the code you write or change; leave other code alone unless a
   In docs and docstrings, write math and units in math mode (e.g. `$\mathrm{Hz}$`).
 - Write no comment unless the code cannot speak for itself; then write one short line with the key point.
 - **Required:** code, comments, docs and tests describe the code as it is now, not its earlier versions: no "now uses", "instead of the old" or "previously".
-  History belongs in commit messages and pull requests.
+  History belongs in the git log and pull requests.
 - In Markdown, put each sentence on its own line.
 - Each docs section is for one kind of reader; write only what that reader came for, in the section they would look in.
   Extra text confuses readers, so leave out anything they don't need, even if it is true.

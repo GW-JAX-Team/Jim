@@ -11,7 +11,7 @@ Apply the rules to the code you write or change; leave other code alone unless a
   - tests: `uv run --group test pytest <path>`.
     Run only the tests that cover your change, not the whole suite: integration and cross-validation tests are expensive (see the repo section), and CI runs them.
   - lint and type checks: `uv run --group test pre-commit run --all-files`
-  - docs: `uv run --group doc python docs/gen_api.py`, then `uv run --group doc zensical serve -f _zensical_build.toml`
+  - docs: build them as `.github/workflows/docs.yml` does, with `uv run --group doc`
 - When you change dependencies, run `uv lock`.
 - **Required:** every package that `src/` imports is declared in `pyproject.toml`.
 - Write each commit message as one Conventional Commits line (`fix(scope): subject`), with no body; one logical change per commit.

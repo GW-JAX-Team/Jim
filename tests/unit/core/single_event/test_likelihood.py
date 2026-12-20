@@ -465,8 +465,6 @@ class TestTransientLikelihoodFD:
         )
         assert isinstance(likelihood, TransientLikelihoodFD)
         assert hasattr(likelihood, "tc_range")
-        assert hasattr(likelihood, "tc_array")
-        assert hasattr(likelihood, "time_frequency_indices")
         assert likelihood.tc_range == (-0.1, 0.1)
 
     def test_time_marg_custom_tc_range(self, detectors_and_waveform):
@@ -482,45 +480,95 @@ class TestTransientLikelihoodFD:
         assert likelihood.tc_range == custom_range
 
     @pytest.mark.parametrize("phase", [False, True])
-    @pytest.mark.parametrize("tc_range", [(-0.1, 0.1), (0.02, 0.08), (-0.08, -0.02)])
-    def test_time_reduction_matches_masked_fft_values_and_gradients(
-        self, detectors_and_waveform, phase, tc_range
-    ):
-        ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
+    def test_time_reduction_matches_dense_quadrature(self, phase):
+        ifo = get_H1()
+        start, trigger = 100.0, 100.25
+        data = Data.from_td(
+            jnp.zeros(128),
+            1 / 256,
+            start_time=start,
+            trigger_time=trigger,
+            window=jnp.ones(128),
+        )
+        ifo.set_data(data)
+        frequencies = data.frequencies
+        f_min, f_max = 16.0, 120.0
+        band = (frequencies >= f_min) & (frequencies <= f_max)
+
+        def waveform(frequencies, params):
+            amplitude = jnp.exp(-1j * params["phase_c"]) / params["d_L"]
+            plus = jnp.full(frequencies.shape, amplitude)
+            return {"p": plus, "c": 1j * plus}
+
+        params = {**example_params(), "d_L": 1.0, "t_c": 0.35 / 128}
+        strain = ifo.fd_response(frequencies, waveform(frequencies, params), params)
+        strain = jnp.where(band, strain, 0.0)
+        df = frequencies[1] - frequencies[0]
+        params["d_L"] = jnp.sqrt(4 * df * jnp.sum(jnp.abs(strain) ** 2)) / 30
+        strain /= params["d_L"]
+        ifo.set_data(
+            Data.from_fd(strain, frequencies, start_time=start, trigger_time=trigger)
+        )
+        ifo.set_psd(PowerSpectrum(jnp.ones_like(frequencies), frequencies))
+
+        tc_range = (-0.02, 0.024)
         likelihood = TransientLikelihoodFD(
-            ifos,
+            [ifo],
             waveform,
-            f_min=fmin,
-            f_max=fmax,
+            f_min=f_min,
+            f_max=f_max,
             phase_marginalization=phase,
             time_marginalization={"tc_range": tc_range},
         )
-        values = jax.random.normal(jax.random.key(42), (2, len(likelihood.frequencies)))
-        correlation = (values[0] + 1j * values[1]) / len(likelihood.frequencies)
-        indices = jnp.rint(likelihood.frequencies * likelihood.duration).astype(
-            jnp.int64
+        direct = TransientLikelihoodFD(
+            [ifo], waveform, f_min=f_min, f_max=f_max, phase_marginalization=phase
         )
-        selected = (likelihood.tc_array > tc_range[0]) & (
-            likelihood.tc_array < tc_range[1]
+        evaluate_times = jax.jit(
+            jax.vmap(lambda tc: direct.evaluate({**params, "t_c": tc}))
         )
 
-        def reference(correlation):
-            dense = jnp.zeros(len(likelihood.tc_array), dtype=correlation.dtype)
-            spectrum = jnp.fft.fft(dense.at[indices].add(correlation))
-            integrand = log_i0(jnp.abs(spectrum)) if phase else spectrum.real
-            # Uniform prior on t_c over tc_range: every sample weighs spacing / width.
-            spacing = likelihood.tc_array[1] - likelihood.tc_array[0]
-            return logsumexp(jnp.where(selected, integrand, -jnp.inf)) + jnp.log(
-                spacing / (tc_range[1] - tc_range[0])
-            )
+        low, high = tc_range
+        width = high - low
 
+        def dense_quadrature(n):
+            times = low + (jnp.arange(n) + 0.5) * (width / n)
+            return logsumexp(evaluate_times(times)) - jnp.log(n)
+
+        expected = dense_quadrature(32768)
+        quadrature_error = abs(expected - dense_quadrature(65536))
+        actual = likelihood.evaluate(params)
+        print(
+            f"phase={phase}: refined error={float(actual - expected):.6g}, "
+            f"dense quadrature difference={float(quadrature_error):.6g}"
+        )
+        assert quadrature_error < 1e-6
+        assert actual == pytest.approx(float(expected), abs=1e-6)
+        assert jax.jit(likelihood.evaluate)(params) == pytest.approx(
+            float(expected), abs=1e-6
+        )
+        template_params = {**params, "t_c": 0.0}
+        template = ifo.fd_response(
+            likelihood.frequencies,
+            waveform(likelihood.frequencies, template_params),
+            template_params,
+        )
+        correlation = 4 * df * template * jnp.conj(strain[band])
         reduce = likelihood._reduce_phase_time if phase else likelihood._reduce_time
-        actual_value, actual_gradient = jax.jit(jax.value_and_grad(reduce))(correlation)
-        expected_value, expected_gradient = jax.jit(jax.value_and_grad(reference))(
-            correlation
+        assert jnp.all(jnp.isfinite(jax.grad(reduce)(correlation)))
+
+        def at_distance(d_L):
+            return likelihood.evaluate({**params, "d_L": d_L})
+
+        step = 1e-6 * params["d_L"]
+        difference = (
+            at_distance(params["d_L"] + step) - at_distance(params["d_L"] - step)
+        ) / (2 * step)
+        assert jax.grad(at_distance)(params["d_L"]) == pytest.approx(
+            float(difference), rel=1e-5
         )
-        assert actual_value == pytest.approx(float(expected_value), abs=1e-12)
-        assert jnp.allclose(actual_gradient, expected_gradient, rtol=1e-11, atol=1e-12)
+        shifted = correlation * jnp.exp(2j * jnp.pi * likelihood.frequencies / 128)
+        batched = jax.jit(jax.vmap(reduce))(jnp.stack([correlation, shifted]))
+        assert jnp.allclose(batched - 30**2 / 2, expected, rtol=0.0, atol=1e-6)
 
     @pytest.mark.slow
     def test_close_frequency_grids_preserve_duplicate_fft_bin_accumulation(self):
@@ -542,15 +590,20 @@ class TestTransientLikelihoodFD:
             jnp.int64
         )
         assert len(jnp.unique(indices)) < len(indices)
-        assert not isinstance(likelihood.time_frequency_indices, slice)
+        assert not isinstance(likelihood._time_bins, slice)
         correlation = jnp.arange(len(indices)) + 0.1j
-        expected = jnp.fft.fft(
-            jnp.zeros(len(likelihood.tc_array), dtype=correlation.dtype)
-            .at[indices]
-            .add(correlation)
+        padding = likelihood._time_padding
+        grid = jnp.arange(likelihood._time_cells + 2 * padding) + 0.5 - padding
+        times = likelihood.tc_range[0] + likelihood._time_spacing * grid
+        expected = (
+            jnp.exp(-2j * jnp.pi * likelihood.df * times[:, None] * indices)
+            @ correlation
         )
         assert jnp.allclose(
-            jax.jit(likelihood._time_fft)(correlation), expected, rtol=1e-12, atol=1e-12
+            jax.jit(likelihood._time_grid_inner_product)(correlation),
+            expected,
+            rtol=1e-12,
+            atol=1e-10,
         )
 
     def test_time_marg_fixed_t_c_raises(self, detectors_and_waveform):
@@ -644,28 +697,38 @@ class TestTransientLikelihoodFD:
             f_min=f_min,
             f_max=f_max,
         )
+        tc_range = (-0.5, 0.5)
         marginalized = TransientLikelihoodFD(
             ifos,
             waveform,
             f_min=f_min,
             f_max=f_max,
-            time_marginalization={"tc_range": (-0.5, 0.5)},
+            time_marginalization={"tc_range": tc_range},
         )
         params = {**example_params(), "d_L": 1.0}
-        times = marginalized.tc_array
-        direct = jax.vmap(lambda tc: base.evaluate({**params, "t_c": tc}))(times)
-        selected = (times > -0.5) & (times < 0.5)
-        spacing = times[1] - times[0]
-        expected = logsumexp(jnp.where(selected, direct, -jnp.inf)) + jnp.log(
-            spacing / 1.0
+        evaluate_times = jax.jit(
+            jax.vmap(lambda tc: base.evaluate({**params, "t_c": tc}))
         )
-        assert float(marginalized.evaluate(params)) == pytest.approx(
-            float(expected), abs=1e-10
+
+        def dense_quadrature(n):
+            low, high = tc_range
+            times = low + (jnp.arange(n) + 0.5) * ((high - low) / n)
+            return logsumexp(evaluate_times(times)) - jnp.log(n)
+
+        expected = dense_quadrature(4096)
+        quadrature_error = abs(expected - dense_quadrature(8192))
+        actual = marginalized.evaluate(params)
+        print(
+            f"{n_samples=}, {include_highest_frequency=}: "
+            f"refined error={float(actual - expected):.6g}, "
+            f"dense quadrature difference={float(quadrature_error):.6g}"
         )
+        assert quadrature_error < 1e-6
+        assert float(actual) == pytest.approx(float(expected), abs=1e-6)
         cache = marginalized.generate_waveform(params)
         assert float(
             marginalized.evaluate_from_waveform(params, cache)
-        ) == pytest.approx(float(expected), abs=1e-10)
+        ) == pytest.approx(float(actual), abs=1e-10)
 
     @pytest.mark.parametrize(
         "tc_range",
@@ -683,33 +746,6 @@ class TestTransientLikelihoodFD:
                 f_max=fmax,
                 time_marginalization={"tc_range": tc_range},
             )
-
-    def test_time_marg_geq_base(self, detectors_and_waveform):
-        """Time-marginalized log-likelihood is >= base + log(spacing / width).
-
-        _reduce_time returns logsumexp(tc_range terms) + log(spacing / width) for a
-        uniform prior on t_c over tc_range, as in bilby.  Since t_c=0 lies within
-        the default tc_range (-0.1, 0.1), the t=0 term is always included in the
-        logsumexp, giving the lower bound marg >= base + log(spacing / width).
-        """
-        ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
-        marg = TransientLikelihoodFD(
-            detectors=ifos,
-            waveform=waveform,
-            f_min=fmin,
-            f_max=fmax,
-            time_marginalization={},
-        )
-        base = TransientLikelihoodFD(
-            detectors=ifos, waveform=waveform, f_min=fmin, f_max=fmax
-        )
-        marg_result = marg.evaluate(example_params())
-        base_result = base.evaluate(example_params())
-        assert jnp.isfinite(marg_result)
-        weight = (marg.tc_array[1] - marg.tc_array[0]) / (
-            marg.tc_range[1] - marg.tc_range[0]
-        )
-        assert marg_result >= base_result + jnp.log(weight)
 
     # ------------------------------------------------------------------
     # Phase marginalization
@@ -849,60 +885,6 @@ class TestTransientLikelihoodFD:
             phase_marginalization=True,
         )
         assert jnp.isfinite(likelihood.evaluate(example_params()))
-
-    def test_phase_time_marg_geq_base(self, detectors_and_waveform):
-        """Phase+time marg log-likelihood is >= base + log(spacing / width).
-
-        Same reasoning as test_time_marg_geq_base: the t=0 term is always
-        included, giving marg >= base + log(spacing / width).
-        """
-        ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
-        marg = TransientLikelihoodFD(
-            detectors=ifos,
-            waveform=waveform,
-            f_min=fmin,
-            f_max=fmax,
-            time_marginalization={},
-            phase_marginalization=True,
-        )
-        base = TransientLikelihoodFD(
-            detectors=ifos, waveform=waveform, f_min=fmin, f_max=fmax
-        )
-        marg_result = marg.evaluate(example_params())
-        base_result = base.evaluate(example_params())
-        assert jnp.isfinite(marg_result)
-        weight = (marg.tc_array[1] - marg.tc_array[0]) / (
-            marg.tc_range[1] - marg.tc_range[0]
-        )
-        assert marg_result >= base_result + jnp.log(weight)
-
-    def test_phase_time_marg_geq_phase_only(self, detectors_and_waveform):
-        """Phase+time marg log-likelihood is >= phase-only + log(spacing / width).
-
-        The t=0 term is always included in the logsumexp, giving
-        pt >= p + log(spacing / width).
-        """
-        ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
-        pt = TransientLikelihoodFD(
-            detectors=ifos,
-            waveform=waveform,
-            f_min=fmin,
-            f_max=fmax,
-            time_marginalization={},
-            phase_marginalization=True,
-        )
-        p = TransientLikelihoodFD(
-            detectors=ifos,
-            waveform=waveform,
-            f_min=fmin,
-            f_max=fmax,
-            phase_marginalization=True,
-        )
-        pt_result = pt.evaluate(example_params())
-        p_result = p.evaluate(example_params())
-        assert jnp.isfinite(pt_result)
-        weight = (pt.tc_array[1] - pt.tc_array[0]) / (pt.tc_range[1] - pt.tc_range[0])
-        assert pt_result >= p_result + jnp.log(weight)
 
     # ------------------------------------------------------------------
     # Distance marginalization
@@ -4111,13 +4093,13 @@ class TestGroundBased3GDetectors:
     @pytest.mark.parametrize(
         "kind",
         [
-            "time",
+            pytest.param("time", marks=pytest.mark.slow),
             pytest.param("heterodyne", marks=pytest.mark.slow),
             pytest.param("multiband", marks=pytest.mark.slow),
         ],
     )
     def test_other_likelihoods_follow_the_rotation(self, kind):
-        """Switching the rotation off moves these likelihoods as it moves the full one."""
+        """Check each likelihood's response to rotation against direct evaluation."""
         rotating, _ = self._injected(get_ET(earth_rotation=True)[0])
         static = self._static_copy(rotating)
 
@@ -4126,9 +4108,27 @@ class TestGroundBased3GDetectors:
                 static, kind
             )
 
-        full = shift("full")
-        assert full > 1e-3
-        assert shift(kind) == pytest.approx(full, abs=1e-4)
+        if kind == "time":
+
+            def direct_time_average(detector):
+                likelihood = self._likelihood([detector])
+                params = dict(LONG_SIGNAL_PARAMS)
+                cache = likelihood.generate_waveform(params)
+                times = -0.1 + (jnp.arange(2000) + 0.5) * 0.0001
+                values = jax.lax.map(
+                    lambda tc: likelihood.evaluate_from_waveform(
+                        {**params, "t_c": tc}, cache
+                    ),
+                    times,
+                    batch_size=20,
+                )
+                return float(logsumexp(values) - jnp.log(len(times)))
+
+            expected = direct_time_average(rotating) - direct_time_average(static)
+        else:
+            expected = shift("full")
+        assert expected > 1e-3
+        assert shift(kind) == pytest.approx(expected, abs=1e-4)
 
 
 class TestMarginalizationAssumptions:
@@ -4197,12 +4197,12 @@ class TestMarginalizationAssumptions:
         )
         assert "has modes up to m = 4" in warnings()
 
-    def test_time_marginalization_warns_if_tc_range_exceeds_the_time_grid(
+    def test_time_marginalization_warns_if_tc_range_exceeds_the_time_span(
         self, detectors_and_waveform, warnings
     ):
         ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
         duration = float(ifos[0].data.duration)
-        # Twice as wide as the time grid, which spans the duration of the data.
+        # Twice as wide as the time span of the data, its duration.
         TransientLikelihoodFD(
             ifos,
             waveform,
@@ -4210,10 +4210,10 @@ class TestMarginalizationAssumptions:
             f_max=fmax,
             time_marginalization={"tc_range": (-duration, duration)},
         )
-        assert "extends beyond the time grid of the data" in warnings()
+        assert "extends beyond the time span of the data" in warnings()
         assert "may be inaccurate" in warnings()
 
-    def test_time_marginalization_is_silent_inside_the_time_grid(
+    def test_time_marginalization_is_silent_inside_the_time_span(
         self, detectors_and_waveform, warnings
     ):
         ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
@@ -4224,4 +4224,4 @@ class TestMarginalizationAssumptions:
             f_max=fmax,
             time_marginalization={"tc_range": (-0.1, 0.1)},
         )
-        assert "extends beyond the time grid" not in warnings()
+        assert "extends beyond the time span" not in warnings()

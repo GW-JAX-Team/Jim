@@ -1,6 +1,6 @@
 import logging
 from abc import abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from numbers import Integral
 from typing import Any, Optional, Union
@@ -12,6 +12,7 @@ from evosax.core.restart import RestartParams, RestartState, cma_cond
 from jax.scipy.special import logsumexp
 from jaxtyping import Array, Complex, Float
 from ripplegw.interfaces import DistanceScaledWaveform, Waveform
+from scipy.fft import next_fast_len
 from scipy.interpolate import interp1d
 
 from jimgw.core.base import LikelihoodBase
@@ -778,7 +779,9 @@ class TransientLikelihoodFD(SingleEventLikelihood):
     # Time marginalization
     # ------------------------------------------------------------------
 
-    def _init_time_marginalization(self, config: TimeMargConfig) -> None:
+    def _init_time_marginalization(
+        self, config: TimeMargConfig, density: int = 8, padding: int = 8
+    ) -> None:
         # --------------------------------------------------------------
         # Time marginalization validation
         # --------------------------------------------------------------
@@ -789,56 +792,173 @@ class TransientLikelihoodFD(SingleEventLikelihood):
         low, high = self.tc_range
         if not bool(jnp.isfinite(low) & jnp.isfinite(high)) or not low < high:
             raise ValueError("tc_range must contain finite, increasing bounds.")
-        time_frequency_indices = jnp.rint(self.frequencies * self.duration).astype(
-            jnp.int64
-        )
-        # Preserve the usual half-sampling-rate grid, extending it when an odd-length
-        # spectrum or a selected Nyquist bin needs one additional FFT coefficient.
-        n_fft = max(
-            max(d.data.n_time // 2 for d in self.detectors),
-            int(time_frequency_indices[-1]) + 1,
-        )
-        self.time_frequency_indices = self._static_selection(time_frequency_indices)
-        self.tc_array = jnp.fft.fftfreq(n_fft, float(self.df))
-        # In FFT order an interval spanning zero wraps around the array. Shift it
-        # first so the accepted times form a static slice instead of a gather.
-        sorted_times = jnp.fft.fftshift(self.tc_array)
-        time_indices = jnp.flatnonzero((sorted_times > low) & (sorted_times < high))
-        if len(time_indices) == 0:
+        low, high = float(low), float(high)
+        df = float(self.df)
+        # A shift of t_c is cyclic with the period 1 / df of the data.
+        half_period = 1 / (2 * df)
+        if high <= -half_period or low >= half_period:
             raise ValueError(
-                "tc_range does not contain any time-marginalization samples."
+                f"tc_range ({low}, {high}) lies outside the time span of the data, "
+                f"({-half_period}, {half_period}) s."
             )
-        self._time_selection = self._static_selection(time_indices)
-        grid_low = float(sorted_times[0])
-        grid_high = grid_low + 1 / float(self.df)
-        if float(low) < grid_low or float(high) > grid_high:
+        if low < -half_period or high > half_period:
             logger.warning(
-                "tc_range (%s, %s) extends beyond the time grid of the data, "
+                "tc_range (%s, %s) extends beyond the time span of the data, "
                 "(%s, %s) s, so the marginalized likelihood may be inaccurate.",
-                float(low),
-                float(high),
-                grid_low,
-                grid_high,
+                low,
+                high,
+                -half_period,
+                half_period,
             )
-        # t_c has a uniform prior over tc_range: a sample of the time grid
-        # weighs (time spacing) / (width of tc_range), and the time spacing is
-        # 1 / (n_fft * df).
-        self._log_time_weight = -jnp.log((high - low) * n_fft * float(self.df))
 
-    def _time_fft(
+        # --------------------------------------------------------------
+        # Start grid of the time integral
+        # --------------------------------------------------------------
+
+        # `density` cells per cycle of f_max tile tc_range, plus `padding` on each side.
+        bins = jnp.rint(self.frequencies * self.duration).astype(jnp.int64)
+        first, last = int(bins.min()), int(bins.max())
+        n_cells = int(jnp.ceil(density * last * df * (high - low)))
+        spacing = (high - low) / n_cells
+        n_grid = n_cells + 2 * padding
+        start = low + (0.5 - padding) * spacing
+        # Chirp-z transform: 2 q m = q^2 + m^2 - (m - q)^2 makes the sum a convolution.
+        rate = df * spacing
+        offsets = bins - first
+        lags = jnp.arange(first - last, n_grid)
+        # A 5-smooth length: GPU FFTs are slow for factors 7 and 11.
+        length = next_fast_len(last - first + n_grid, real=True)
+        kernel = jnp.zeros(length, dtype=jnp.complex128)
+        kernel = kernel.at[lags % len(kernel)].set(
+            jnp.exp(1j * jnp.pi * rate * lags**2)
+        )
+        grid = jnp.arange(n_grid)
+        self._time_bins = self._static_selection(offsets)
+        self._time_chirp = jnp.exp(
+            -2j * jnp.pi * bins * df * start - 1j * jnp.pi * rate * offsets**2
+        )
+        self._time_kernel = jnp.fft.fft(kernel)
+        self._time_dechirp = jnp.exp(
+            -2j * jnp.pi * first * rate * grid - 1j * jnp.pi * rate * grid**2
+        )
+        # Removing the band centre makes the inner product low-pass for interpolation.
+        self._time_centre_frequency = (first + last) / 2 * df
+        self._time_demodulation = jnp.exp(
+            2j * jnp.pi * self._time_centre_frequency * (start + spacing * grid)
+        )
+        self._time_spacing = spacing
+        self._time_cells = n_cells
+        self._time_padding = padding
+
+    def _time_grid_inner_product(
         self, complex_d_inner_h: Complex[Array, " n_freq"]
-    ) -> Complex[Array, " n_time"]:
-        """Place every frequency of the likelihood on its FFT bin, zeroing unused bins."""
-        dense = jnp.zeros(len(self.tc_array), dtype=complex_d_inner_h.dtype)
-        dense = dense.at[self.time_frequency_indices].add(complex_d_inner_h)
-        return jnp.fft.fft(dense, norm="backward")
+    ) -> Complex[Array, " n_grid"]:
+        """Return the inner product of data and template at the start-grid times."""
+        signal = jnp.zeros(len(self._time_kernel), dtype=complex_d_inner_h.dtype)
+        signal = signal.at[self._time_bins].add(complex_d_inner_h * self._time_chirp)
+        convolution = jnp.fft.ifft(jnp.fft.fft(signal) * self._time_kernel)
+        return convolution[: len(self._time_dechirp)] * self._time_dechirp
+
+    def _time_quadrature(
+        self,
+        complex_d_inner_h: Complex[Array, " n_freq"],
+        integrand: Callable[[Complex[Array, " n"]], Float[Array, " n"]],
+        cells: int = 64,
+        factor: int = 8,
+        levels: int = 3,
+    ) -> FloatScalar:
+        """Return the log of the time integral over tc_range, divided by its width.
+
+        The midpoint rule on the start grid; while the cells holding more than
+        $e^{-20}$ of the integral, with their neighbours, number at most ``cells``,
+        each is split into ``factor`` cells, at most ``levels`` times. There the
+        inner product is interpolated from the start grid. The endpoint term of
+        the midpoint rule is added.
+        """
+        padding = self._time_padding
+        spacing = self._time_spacing
+        low, high = self.tc_range
+        log_width = jnp.log(high - low)
+        z = self._time_grid_inner_product(complex_d_inner_h)
+        lowpass = z * self._time_demodulation
+        nodes = jnp.arange(-padding, padding + 1)
+        same = nodes[:, None] == nodes
+
+        def lagrange(offsets):
+            # Weights of the 2 * padding + 1 nearest start cells, at offsets in cells.
+            ratios = (offsets[:, None, None] - nodes) / jnp.where(
+                same, 1, nodes[:, None] - nodes
+            )
+            return jnp.prod(jnp.where(same, 1, ratios), axis=-1)
+
+        def interpolate(cell, weights):
+            return jnp.sum(weights * lowpass[cell[:, None] + padding + nodes], axis=1)
+
+        def carrier(times):
+            return jnp.exp(-2j * jnp.pi * self._time_centre_frequency * times)
+
+        values = integrand(z)[padding : padding + self._time_cells]
+        position = jnp.arange(self._time_cells)
+        valid = jnp.ones(self._time_cells, dtype=bool)
+        edge_levels = jnp.zeros(2)
+        refine = jnp.bool_(True)
+        kept = []
+        for level in range(levels):
+            terms = jnp.where(valid, values + jnp.log(spacing) - log_width, -jnp.inf)
+            heavy = terms >= logsumexp(jnp.concatenate([*kept, terms])) - 20
+            adjacent = (position[1:] - position[:-1] == 1) & valid[1:] & valid[:-1]
+            grow = (
+                heavy
+                | jnp.pad(heavy[:-1] & adjacent, (1, 0))
+                | jnp.pad(heavy[1:] & adjacent, (0, 1))
+            )
+            refine = refine & (jnp.sum(grow) <= cells)
+            kept.append(jnp.where(refine & grow, -jnp.inf, terms))
+            ends = jnp.array([0, self._time_cells * factor**level - 1])
+            edge_levels += refine * jnp.any(grow & (position == ends[:, None]), axis=1)
+            selected = jnp.nonzero(grow, size=cells, fill_value=0)[0]
+            valid = jnp.repeat(refine & (jnp.arange(cells) < jnp.sum(grow)), factor)
+            position = (
+                position[selected][:, None] * factor + jnp.arange(factor)
+            ).ravel()
+            spacing /= factor
+            subdivisions = factor ** (level + 1)
+            offsets = (jnp.arange(subdivisions) + 0.5) / subdivisions - 0.5
+            cell, branch = jnp.divmod(position, subdivisions)
+            # Carrier: the start cell's times the offset's, folded into the weights.
+            weights = lagrange(offsets) * carrier(offsets * self._time_spacing)[:, None]
+            signal = interpolate(cell, weights[branch])
+            demodulation = self._time_demodulation[cell + padding]
+            values = integrand(signal * jnp.conj(demodulation))
+        terms = jnp.where(valid, values + jnp.log(spacing) - log_width, -jnp.inf)
+        total = logsumexp(jnp.concatenate([*kept, terms]))
+
+        # Endpoint term of the midpoint rule: h^2 / 24 [L'(high) - L'(low)].
+        edges = jnp.array([-0.5, 0.5])
+        weights = lagrange(edges)
+        # Derivative of the Lagrange basis: l_j(u) sum_{m != j} 1 / (u - x_m).
+        slopes = weights * jnp.sum(
+            jnp.where(same, 0, 1 / (edges[:, None, None] - nodes)), axis=-1
+        )
+        cell = jnp.array([0, self._time_cells - 1])
+        signal = interpolate(cell, weights)
+        rate = (
+            interpolate(cell, slopes) / self._time_spacing
+            - 2j * jnp.pi * self._time_centre_frequency * signal
+        )
+        phase = carrier(jnp.array([low, high]))
+        log_edges, log_slopes = jax.jvp(integrand, (signal * phase,), (rate * phase,))
+        log_edges = log_edges - log_width
+        widths = self._time_spacing / factor**edge_levels
+        shift = jnp.maximum(total, jnp.max(log_edges))
+        correction = jnp.sum(
+            jnp.array([-1, 1]) * widths**2 * log_slopes * jnp.exp(log_edges - shift)
+        )
+        return shift + jnp.log(jnp.exp(total - shift) + correction / 24)
 
     def _reduce_time(self, complex_d_inner_h: Complex[Array, " n_freq"]) -> FloatScalar:
-        """FFT-based time marginalization (real part)."""
-        fft_d_inner_h = jnp.fft.fftshift(self._time_fft(complex_d_inner_h))[
-            self._time_selection
-        ]
-        return logsumexp(fft_d_inner_h.real) + self._log_time_weight
+        """Time marginalization (real part)."""
+        return self._time_quadrature(complex_d_inner_h, lambda z: z.real)
 
     # ------------------------------------------------------------------
     # Phase marginalization
@@ -955,12 +1075,8 @@ class TransientLikelihoodFD(SingleEventLikelihood):
     def _reduce_phase_time(
         self, complex_d_inner_h: Complex[Array, " n_freq"]
     ) -> FloatScalar:
-        """FFT-based time + phase marginalization (Bessel-weighted FFT)."""
-        fft_d_inner_h = jnp.fft.fftshift(self._time_fft(complex_d_inner_h))[
-            self._time_selection
-        ]
-        log_i0_abs_fft = log_i0(jnp.absolute(fft_d_inner_h))
-        return logsumexp(log_i0_abs_fft) + self._log_time_weight
+        """Time + phase marginalization (Bessel-weighted)."""
+        return self._time_quadrature(complex_d_inner_h, lambda z: log_i0(jnp.abs(z)))
 
     def _reduce_phase_distance(
         self,

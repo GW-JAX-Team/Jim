@@ -22,6 +22,8 @@ jim-run [CONFIG] [OPTIONS]
 
 ## Fast aligned analyses
 
+For a worked example, follow the [aligned CLI tutorial](../tutorials/aligned_cli.md).
+
 Use the aligned sampler for a template search, pilot runs, dense refits, a final nested sampling run and dense reweighting in one command.
 The standard sampler configurations remain available.
 
@@ -61,10 +63,10 @@ Supply a common band with exactly the following arrays, repeating the H1 entries
 
 | NPZ key | Contents |
 | --- | --- |
-| `grid` | Positive, uniform, increasing float64 frequencies in $\\mathrm{Hz}$ |
+| `grid` | Positive, uniform, increasing float64 frequencies in $\mathrm{Hz}$ |
 | `H1_strain` | Complex128 strain on the grid |
 | `H1_psd` | Positive float64 one-sided strain PSD on the grid, with optional positive infinity in a low-frequency prefix |
-| `H1_f` | Ten logarithmically spaced calibration frequencies in $\\mathrm{Hz}$ |
+| `H1_f` | Ten logarithmically spaced calibration frequencies in $\mathrm{Hz}$ |
 | `H1_mu_A`, `H1_sigma_A` | Ten fractional amplitude means and standard deviations |
 | `H1_mu_phi`, `H1_sigma_phi` | Ten phase means and standard deviations in radians |
 
@@ -100,7 +102,7 @@ See the [native kernel limits](likelihood.md#native-walk-and-stage-limits).
 ### Choose the prior and schedule
 
 The aligned profiles use a distinct TOML schema selected by `sampler.type = "aligned"`.
-Set detector-frame chirp mass limits `M_c` in solar masses, minimum mass ratio `q_min`, maximum spin magnitude `a_max`, distance limits `d_L` in $\\mathrm{Mpc}$ and geocentric time offsets `t_c` in seconds from the trigger.
+Set detector-frame chirp mass limits `M_c` in solar masses, minimum mass ratio `q_min`, maximum spin magnitude `a_max`, distance limits `d_L` in $\mathrm{Mpc}$ and geocentric time offsets `t_c` in seconds from the trigger.
 The mass prior is uniform in component masses within the configured support.
 The distance density scales as the square of the luminosity distance.
 The tidal model also requires `ra` and `dec` in radians and the upper bound `lambda_max` on each tidal deformability.

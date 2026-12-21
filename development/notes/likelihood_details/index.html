@@ -29,7 +29,7 @@
       
       
       <link rel="icon" href="../../assets/images/favicon.png">
-      <meta name="generator" content="zensical-0.1.6">
+      <meta name="generator" content="zensical-0.1.7">
     
     
       
@@ -40,7 +40,7 @@
       
         
       
-      <link rel="stylesheet" href="../../assets/stylesheets/modern/main.66234c7e.min.css">
+      <link rel="stylesheet" href="../../assets/stylesheets/modern/main.eb881c21.min.css">
       
         
           
@@ -3214,8 +3214,14 @@ When <code>f_max</code> is not given, the likelihood ends at the upper end of th
 <p>Whitened data (<code>Detector.whitened_frequency_domain_data</code> and <code>whitened_time_domain_data</code>) use the frequency range of the data, not that of a likelihood; for data without a range, set <code>data.frequency_bounds</code> to limit them.</p>
 <h2 id="time-marginalisation">Time marginalisation<a class="headerlink" href="#time-marginalisation" title="Permanent link">¤</a></h2>
 <p>With <code>time_marginalization</code>, the likelihood is averaged over a uniform prior on <span class="arithmatex">\(t_c\)</span> in <code>tc_range</code>.
-The average is a sum over the samples of the FFT time grid that lie inside the range, each weighted by the time spacing <span class="arithmatex">\(1/(N\,\Delta f)\)</span> of the FFT grid of length <span class="arithmatex">\(N\)</span>, divided by the width <span class="arithmatex">\(W\)</span> of <code>tc_range</code>:</p>
-<div class="arithmatex">\[\ln \bar L = \ln \left[\frac{1}{W}\sum_{t_k \in \text{tc\_range}} \frac{L(t_k)}{N\,\Delta f}\right].\]</div>
+The integral is a sum over cells <span class="arithmatex">\(k\)</span> of width <span class="arithmatex">\(\Delta t_k\)</span>:</p>
+<div class="arithmatex">\[\ln \bar L = \ln \left[\frac{1}{W}\sum_k L(t_k)\,\Delta t_k\right],\]</div>
+<p>with <span class="arithmatex">\(W\)</span> the width of <code>tc_range</code>.
+The start cells tile <code>tc_range</code> with at least eight cells per cycle of the highest frequency, and a chirp-z transform gives the inner product of data and template at all of them.
+The cells that hold more than <span class="arithmatex">\(e^{-20}\)</span> of the integral, with their neighbours, are split into eight while they number at most 64, at most three times.
+Splitting all of them keeps every boundary between cells of different widths where the integrand is negligible.
+There the inner product, with the band centre removed, is the Lagrange interpolant through the 17 nearest start cells.
+The midpoint rule's endpoint term, <span class="arithmatex">\(\frac{h^2}{24}\left[L'(t_\mathrm{high}) - L'(t_\mathrm{low})\right]\)</span> with <span class="arithmatex">\(h\)</span> the width of the cell at each end, is added, so the integrand need not vanish at the ends of <code>tc_range</code>.</p>
 <p>The evidence of a run with time marginalisation includes the prior on <span class="arithmatex">\(t_c\)</span>, normalised over <code>tc_range</code>, so it is comparable with a run that samples <span class="arithmatex">\(t_c\)</span> with a uniform prior on the same range.
 The posterior of the other parameters does not depend on the normalisation.</p>
 <h2 id="heterodyning-relative-binning">Heterodyning (Relative binning)<a class="headerlink" href="#heterodyning-relative-binning" title="Permanent link">¤</a></h2>
@@ -3301,7 +3307,7 @@ Without such a prior they default to 2.12 s and 53 Hz, which assume that the dat
       <script id="__config" type="application/json">{"annotate":null,"base":"../..","features":["content.code.copy","navigation.instant","navigation.tabs","navigation.top","toc.follow","header.autohide"],"redirect":null,"search":"../../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"default":"stable","provider":"mike"}}</script>
     
     
-      <script src="../../assets/javascripts/bundle.6e080b7b.min.js"></script>
+      <script src="../../assets/javascripts/bundle.40ef154a.min.js"></script>
       
       
         <script src="../../javascripts/mathjax.js"></script>

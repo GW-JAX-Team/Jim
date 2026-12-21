@@ -457,7 +457,8 @@ def test_three_site_tables(edges):
 
 
 @pytest.mark.slow
-def test_aligned_cli_posterior(tmp_path):
+@pytest.mark.parametrize("sampler_type", ["lightning", "aligned"])
+def test_aligned_cli_posterior(tmp_path, sampler_type):
     """Run a complete small event from TOML through the native sampler."""
     import json
     import tomllib
@@ -473,6 +474,7 @@ def test_aligned_cli_posterior(tmp_path):
     init = runner.invoke(app, ["--init", str(config), "--profile", "aligned-bbh"])
     assert init.exit_code == 0, init.output
     raw = tomllib.loads(config.read_text())
+    raw["sampler"]["type"] = sampler_type
     raw["data"].update(trigger_time=settings["gps"], start_time=settings["start"])
     raw["prior"] = settings["bounds"]
     raw["seed"] = 5

@@ -76,8 +76,8 @@ class Jim:
                 parameter space from the prior parameter space.
             periodic: Periodic sampling-space parameters.  For most samplers,
                 pass a ``dict`` mapping parameter name to ``(lo, hi)`` bounds
-                (e.g. ``{"phase_c": (0.0, 6.2832)}``).  For the BlackJAX
-                NS AW sampler (unit-cube space), pass a ``list`` of parameter
+                (e.g. ``{"phase_c": (0.0, 6.2832)}``). For BlackJAX NS AW
+                and Lightning (unit-cube space), pass a ``list`` of parameter
                 names (bounds are implicit as ``[0, 1]``).
             seed: Integer random seed. The keys for sampling, the initial
                 positions and the posterior check are all derived from it at
@@ -152,11 +152,11 @@ class Jim:
                 )
 
             if isinstance(periodic, list):
-                # NS AW style: list[str] → list[int].
-                if sampler_config.type != "blackjax-ns-aw":
+                # Convert unit-cube names to indices.
+                if sampler_config.type not in ("blackjax-ns-aw", "lightning"):
                     raise ValueError(
                         "List-form periodic (names without bounds) is only supported for "
-                        "the 'blackjax-ns-aw' sampler. For other samplers pass a dict "
+                        "'blackjax-ns-aw' and 'lightning'. For other samplers pass a dict "
                         "mapping parameter names to (lo, hi) bounds, e.g. "
                         '{"phase_c": (0.0, 6.2832)}.'
                     )
@@ -471,7 +471,8 @@ class Jim:
                 unnormalized prior.
         """
         if (
-            sampler_config.type in ("blackjax-nss", "blackjax-swig", "blackjax-smc")
+            sampler_config.type
+            in ("blackjax-nss", "blackjax-swig", "blackjax-smc", "lightning")
             and not prior.is_normalized
         ):
             raise ValueError(
@@ -556,7 +557,7 @@ class Jim:
 
                 - flowMC: ``(n_chains, n_dims)`` or ``(n_dims,)`` (broadcast
                   to all chains).
-                - BlackJAX NS AW / NSS: exactly ``(n_live, n_dims)``.
+                - BlackJAX NS AW / NSS and Lightning: exactly ``(n_live, n_dims)``.
                 - BlackJAX SMC: exactly ``(n_particles, n_dims)``.
 
                 The concrete sampler validates the shape and raises

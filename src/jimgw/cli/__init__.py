@@ -83,7 +83,15 @@ def run(
         ),
     ] = None,
     profile: Annotated[
-        Optional[Literal["flowmc", "aligned-bbh", "aligned-bns", "aligned-gwosc"]],
+        Optional[
+            Literal[
+                "flowmc",
+                "lightning-precessing",
+                "aligned-bbh",
+                "aligned-bns",
+                "aligned-gwosc",
+            ]
+        ],
         typer.Option(
             "--profile", help="Choose a template for --init (default: flowmc)."
         ),
@@ -149,10 +157,7 @@ def run(
 
     logger.info("Loaded config from %s", config)
 
-    sampler = raw.get("sampler")
-    if isinstance(sampler, dict) and sampler.get("type") in get_args(
-        LightningSamplerType
-    ):
+    if _uses_native_profile(raw):
         from jimgw.cli._aligned import AlignedConfig, run_aligned
 
         try:
@@ -169,12 +174,29 @@ def run(
             if verbose:
                 logger.exception("Aligned analysis failed")
             typer.echo(f"Aligned analysis error: {exc}", err=True)
+            if isinstance(exc, ValidationError) and any(
+                error["loc"] == ("waveform", "approximant") for error in exc.errors()
+            ):
+                typer.echo(
+                    'For other Jim waveforms use the standard configuration with type = "lightning" and backend = "jax".',
+                    err=True,
+                )
             raise typer.Exit(code=2) from exc
         return
 
     try:
         cfg = PipelineConfig.model_validate(raw)
     except ValidationError as exc:
+        sampler = raw.get("sampler")
+        if (
+            isinstance(sampler, dict)
+            and sampler.get("type") == "lightning"
+            and any(err["loc"][:1] == ("sampler",) for err in exc.errors())
+        ):
+            typer.echo(
+                "The standard 'lightning' schema uses n_live, n_delete and steps. Remove settings from other samplers.",
+                err=True,
+            )
         typer.echo(f"Config validation error:\n{exc}", err=True)
         raise typer.Exit(code=2) from exc
 
@@ -234,9 +256,9 @@ def run(
     prior = build_prior(cfg.prior)
 
     # Stage 5: transforms and periodic parameters
-    # NS AW samples the unit cube; SMC prefers every parameter on the real line.
+    # NS AW and Lightning sample a unit cube.
     space: Literal["default", "unit_cube", "unbounded"] = "default"
-    if cfg.sampler.type == "blackjax-ns-aw":
+    if cfg.sampler.type in ("blackjax-ns-aw", "lightning"):
         space = "unit_cube"
     elif cfg.sampler.type == "blackjax-smc":
         space = "unbounded"
@@ -294,6 +316,26 @@ def run(
     except FileExistsError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
+
+
+def _uses_native_profile(raw: dict) -> bool:
+    sampler = raw.get("sampler")
+    if not isinstance(sampler, dict) or sampler.get("type") not in get_args(
+        LightningSamplerType
+    ):
+        return False
+    name = sampler["type"]
+    native = name == "aligned" or sampler.get("backend", "jax") != "jax"
+    standard = "likelihood" in raw
+    if native == standard:
+        typer.echo(
+            f'Sampler "{name}" has incompatible settings. The standard schema requires '
+            '[likelihood] and type = "lightning" with backend = "jax". '
+            'Native profiles use backend = "cpu" or "cuda" with pilot and final.',
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    return native
 
 
 def _log_versions(sampler_type: str) -> None:

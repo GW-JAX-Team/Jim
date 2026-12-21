@@ -20,14 +20,70 @@ jim-run [CONFIG] [OPTIONS]
 
 ---
 
+## Choose a Lightning backend
+
+Start with a profile that matches the likelihood you want to sample.
+All four profiles select `type = "lightning"`.
+
+| Profile | Backend | Inputs | Result |
+| --- | --- | --- | --- |
+| `lightning-precessing` | `jax` | Standard Jim likelihood, here IMRPhenomPv2 with open data | Equal-weight draws in `samples.npz` |
+| `aligned-gwosc` | `cpu` or `cuda` | IMRPhenomD with open data | Weighted rows in `posterior.npz` |
+| `aligned-bbh` | `cpu` or `cuda` | IMRPhenomD with conditioned data | Weighted rows in `posterior.npz` |
+| `aligned-bns` | `cuda` for three detectors, `cpu` also available for two | IMRPhenomD_NRTidalv2 with conditioned data | Weighted rows in `posterior.npz` |
+
+### Run a precessing example
+
+```bash
+jim-run --init precessing.toml --profile lightning-precessing
+jim-run precessing.toml --check
+jim-run precessing.toml
+```
+
+The check validates the configuration offline.
+The last command downloads H1 and L1 data for GW150914 and runs a single nested sampling stage with the standard Jim likelihood.
+The example samples all six Cartesian spin components independently and uniformly between -0.5 and 0.5.
+These illustrative priors keep both spin magnitudes below one and favour some orientations over others.
+Choose priors and check convergence for your analysis before interpreting the samples.
+
+To adapt a standard Jim file, keep `[data]`, `[likelihood]`, `[waveform]`, `[prior]` and `[output]`.
+Replace the entire `[sampler]` table, removing options from the old sampler.
+If your prior uses geocentric `t_c`, set `detector_frame_time = false` in `[sampling]` to preserve that prior.
+
+```toml
+[sampling]
+detector_frame_time = false
+detector_frame_sky = false
+
+[sampler]
+type = "lightning"
+backend = "jax"
+n_live = 512
+n_delete = 128
+steps = 112
+chunk_size = 8
+max_iter = 1000
+dlogz = 0.1
+```
+
+The JAX backend uses the device selected by JAX.
+It evaluates the configured likelihood directly, without the native search, pilot refits or separate dense correction.
+Changing only `backend` in a native profile will leave the wrong data and prior format.
+Jim rejects incompatible configurations and never substitutes another waveform or backend.
+
+The example writes `output/precessing/config.final.toml` and `samples.npz` with physical parameter arrays and corresponding `log_likelihood` values.
+Read `log_Z`, `log_Z_error`, `remaining_dlogz` and `ess` from `diagnostics.json`.
+The ESS describes the quadrature weights before resampling and does not measure autocorrelation.
+Inspect per-batch acceptance counts in `diagnostics.npz` under `n_accept_history`.
+See [Lightning in Python](samplers.md#lightning) for the sampling interface.
+
 ## Fast aligned analyses
 
 For a worked example, follow the [aligned CLI tutorial](../tutorials/aligned_cli.md).
 
 Use Lightning for a template search, pilot runs, dense refits, a final nested sampling run and dense reweighting in one command.
-Set `type = "lightning"` in `[sampler]` to select this aligned-spin pipeline.
-Jim also accepts `type = "aligned"` as an alias.
-The standard sampler configurations remain available.
+Select `type = "lightning"` and `backend = "cpu"` or `"cuda"` in a native profile.
+Jim also accepts `type = "aligned"` as an alias on this path.
 
 ### Start with open data
 
@@ -455,7 +511,7 @@ All fields are optional; when omitted, defaults are chosen adaptively based on t
 ## `[sampler]`
 
 The `type` field selects the sampler.
-For Lightning, start with an [aligned-spin profile](#fast-aligned-analyses) and select CPU or CUDA with `backend`.
+For Lightning, [choose a profile](#choose-a-lightning-backend) before configuring the sampler.
 
 ### Sampler comparison
 
@@ -466,7 +522,22 @@ For Lightning, start with an [aligned-spin profile](#fast-aligned-analyses) and 
 | `blackjax-nss` | Nested slice sampling | Yes |
 | `blackjax-swig` | Nested Slice within Gibbs with waveform caching | Yes |
 | `blackjax-ns-aw` | Nested sampling (acceptance-walk) | Yes |
-| `lightning` | Staged nested sampling with dense reweighting for aligned spins | Yes |
+| `lightning` | Differential-evolution nested sampling with JAX or a staged native backend | Yes |
+
+### `type = "lightning"`
+
+The standard Jim configuration uses the following fields.
+The [native profiles](#fast-aligned-analyses) have a separate pilot and final schedule.
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `backend` | `"jax"` | Evaluate the standard Jim likelihood |
+| `n_live` | 512 | Number of live points |
+| `n_delete` | 128 | Points replaced per iteration. Leave an even number of survivors, at least four |
+| `steps` | 112 | Constrained proposals per replacement |
+| `chunk_size` | Full batch | Limit simultaneous likelihood evaluations. Must divide both `n_live` and `n_delete` |
+| `max_iter` | 1000 | Batch limit. Reaching it raises an error |
+| `dlogz` | 0.1 | Stop when the estimated remaining change in log evidence is at most this value |
 
 ### `type = "flowmc"`
 

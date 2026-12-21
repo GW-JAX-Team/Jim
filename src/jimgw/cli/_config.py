@@ -790,14 +790,26 @@ class PipelineConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _validate_ns_aw_constraints(self) -> "PipelineConfig":
-        if self.sampler.type != "blackjax-ns-aw":
+    def _validate_unit_cube_constraints(self) -> "PipelineConfig":
+        if self.sampler.type not in ("blackjax-ns-aw", "lightning"):
             return self
 
         prior_keys = frozenset(self.prior.root.keys())
 
-        if "t_det" in prior_keys and not isinstance(
-            self.prior.root["t_det"], UniformSpec
+        if (
+            self.sampler.type == "lightning"
+            and "t_c" in prior_keys
+            and self.sampling.detector_frame_time
+        ):
+            raise ValueError(
+                "Lightning preserves the t_c prior. Set [sampling] detector_frame_time = false "
+                "to sample t_c, or supply a t_det prior for detector-frame time."
+            )
+
+        if (
+            self.sampler.type == "blackjax-ns-aw"
+            and "t_det" in prior_keys
+            and not isinstance(self.prior.root["t_det"], UniformSpec)
         ):
             raise ValueError(
                 "NS AW sampler: the 't_det' prior must be 'uniform' for automatic "
@@ -806,7 +818,8 @@ class PipelineConfig(BaseModel):
             )
 
         if (
-            "t_c" in prior_keys
+            self.sampler.type == "blackjax-ns-aw"
+            and "t_c" in prior_keys
             and self.sampling.detector_frame_time
             and not isinstance(self.prior.root["t_c"], UniformSpec)
         ):
@@ -826,7 +839,7 @@ class PipelineConfig(BaseModel):
             )
             if not isotropic:
                 raise ValueError(
-                    "NS AW sampler: with [sampling] detector_frame_sky = true, 'ra'/'dec' "
+                    "Unit-cube sampler: with [sampling] detector_frame_sky = true, 'ra'/'dec' "
                     "in [prior] must be isotropic ('ra' uniform over one period, 'dec' "
                     "cosine). Either use such a prior, put the prior on 'azimuth'/'zenith' "
                     "instead, or set [sampling] detector_frame_sky = false to map "

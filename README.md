@@ -50,9 +50,13 @@ pip install -e .
 We recommend using [uv](https://docs.astral.sh/uv/) to manage your Python environment.
 After cloning the repository, run `uv sync` to create a virtual environment with all dependencies installed.
 
-## Experimental aligned-spin inference
+## Experimental Lightning sampler
 
-Lightning is Jim's staged nested sampler for aligned-spin analyses with IMRPhenomD or IMRPhenomD_NRTidalv2.
+Lightning uses differential-evolution walks for nested sampling.
+With `backend = "jax"`, it samples the standard Jim likelihood, including precessing waveforms such as IMRPhenomPv2.
+Try `jim-run --init precessing.toml --profile lightning-precessing` and follow the [Lightning guide](docs/guides/cli.md#choose-a-lightning-backend).
+
+For IMRPhenomD and IMRPhenomD_NRTidalv2, Lightning also offers a staged native pipeline with pilot runs and dense reweighting.
 The fast CUDA walk supports networks of two or three detectors.
 The fast CPU walk supports two detectors.
 The optional native backend combines waveform evaluation, detector projection and likelihood evaluation with the sampling loop on CPU or CUDA.

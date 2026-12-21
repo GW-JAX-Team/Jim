@@ -2,17 +2,20 @@
 
 import math
 from dataclasses import dataclass
-from typing import NamedTuple
+from functools import partial
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax, random
-from scipy.special import logsumexp
 
+from jimgw.samplers.lightning import engine
 
-class IterationLimitError(RuntimeError):
-    """The evidence stopping test was not satisfied within the iteration budget."""
+IterationLimitError = engine.IterationLimitError
+Posterior = engine.Posterior
+SamplerState = engine.SamplerState
+_displacement = engine.displacement
+_integrate = engine.integrate
 
 
 @dataclass(frozen=True)
@@ -22,41 +25,6 @@ class Stage:
     start: int
     steps: int
     scale: float = 1.0
-
-
-@dataclass(frozen=True)
-class Posterior:
-    """Weighted rows, integration diagnostics and per-batch proposal acceptance."""
-
-    points: np.ndarray
-    log_density: np.ndarray
-    weights: np.ndarray
-    log_evidence: float
-    error: float
-    log_volume_fraction: float
-    accepted: np.ndarray
-    attempts: np.ndarray
-    remaining_dlogz: float
-    support_hits: int
-    support_trials: int
-
-    @property
-    def ess(self):
-        """Return the Kish effective count, without a decorrelation correction."""
-        return 1.0 / float(self.weights @ self.weights)
-
-
-class SamplerState(NamedTuple):
-    iteration: jax.Array
-    live: jax.Array
-    levels: jax.Array
-    history: jax.Array
-    accepts: jax.Array
-    log_mass: jax.Array
-    log_integral: jax.Array
-    remaining: jax.Array
-    invalid: jax.Array
-    trace: tuple = ()
 
 
 def _schedule(stages, limit):
@@ -82,116 +50,18 @@ def _schedule(stages, limit):
     return counts, scales
 
 
-def _displacement(gamma, diff, jitter):
-    """Keep the product exact until the jitter addition in fp64-enabled runs."""
-    if diff.dtype == jnp.float32 and jax.config.x64_enabled:
-        # A binary32 product fits in binary64. Widen *before* multiplying
-        # so XLA cannot round it separately when fusing the noise generator.
-        return (gamma.astype(jnp.float64) * diff.astype(jnp.float64) + jitter).astype(
-            jnp.float32
-        )
-    return gamma * diff + jitter
+def _walk(*args, transition_kernel=None, **kwargs):
+    if transition_kernel is None:
+        return engine.walk(*args, **kwargs)
+    from .single_event.aligned.native import Walk
 
+    if isinstance(transition_kernel, Walk):
+        return engine.walk(*args, native_walk=transition_kernel.run, **kwargs)
+    from .single_event.fused import transition
 
-def _walk(
-    key,
-    walkers,
-    scores,
-    donors,
-    threshold,
-    evaluate,
-    steps,
-    scale,
-    trace=False,
-    *,
-    transition_kernel=None,
-):
-    batch, dim = walkers.shape
-    dtype = walkers.dtype
-    size = donors.shape[0]
-
-    def draw(i):
-        pair, mask, axis, rate, noise, jump = random.split(random.fold_in(key, i), 6)
-        first = random.randint(pair, (batch,), 0, size)
-        # A nonzero cyclic offset samples a distinct partner uniformly.
-        offset = random.randint(random.fold_in(pair, 1), (batch,), 1, size)
-        second = (first + offset) % size
-        diff = donors[first] - donors[second]
-        forced = jax.nn.one_hot(random.randint(axis, (batch,), 0, dim), dim, dtype=bool)
-        active = forced | (random.uniform(mask, walkers.shape, dtype) < 0.9)
-        gamma = (
-            scale
-            * 2.38
-            / math.sqrt(2 * max(1, 0.9 * dim))
-            * jnp.exp2(random.uniform(rate, (batch, 1), dtype, minval=-3, maxval=1))
-        )
-        gamma = jnp.where(random.uniform(jump, (batch, 1), dtype) < 0.1, 1, gamma)
-        return diff, gamma, 1e-4 * random.normal(noise, walkers.shape, dtype), active
-
-    def accept(points, values, count, bad, proposal, trial, inside):
-        invalid = jnp.any(jnp.isnan(trial) | jnp.isposinf(trial))
-        take = inside & (trial > threshold) & jnp.isfinite(trial)
-        return (
-            jnp.where(take[:, None], proposal, points),
-            jnp.where(take, trial, values),
-            count + (take.astype(jnp.int32) if trace else take.sum(dtype=jnp.int32)),
-            bad | invalid,
-        )
-
-    zero = jnp.zeros(batch, jnp.int32) if trace else jnp.int32(0)
-    if transition_kernel is not None:
-        from .single_event.aligned.native import Walk
-
-        if isinstance(transition_kernel, Walk):
-            return transition_kernel.run(walkers, scores, threshold, draw, trace)
-        from .single_event.fused import transition
-
-        # The trial from iteration i is scored once. Its selection and the
-        # next unit-box proposal share one native pass at iteration i+1.
-        def advance(i, carry):
-            points, values, count, bad, proposal, trial, inside = carry
-            x, y, candidate, valid, take, faults = transition(
-                points,
-                values,
-                proposal,
-                trial,
-                inside,
-                threshold,
-                *draw(i),
-                kernel=transition_kernel,
-            )
-            accepted = take.astype(jnp.int32) if trace else take.sum(dtype=jnp.int32)
-            return (
-                x,
-                y,
-                count + accepted,
-                bad | jnp.any(faults),
-                candidate,
-                evaluate(candidate),
-                valid,
-            )
-
-        # An empty mask primes the loop without an extra likelihood call.
-        initial = (
-            walkers,
-            scores,
-            zero,
-            jnp.bool_(False),
-            walkers,
-            jnp.zeros_like(scores),
-            jnp.zeros(batch, bool),
-        )
-        return accept(*lax.fori_loop(0, steps, advance, initial))
-
-    def propose(i, carry):
-        points, values, count, bad = carry
-        diff, gamma, jitter, active = draw(i)
-        proposal = points + jnp.where(active, _displacement(gamma, diff, jitter), 0)
-        inside = jnp.all((proposal > 0) & (proposal < 1), axis=1)
-        trial = evaluate(jnp.where(inside[:, None], proposal, points))
-        return accept(points, values, count, bad, proposal, trial, inside)
-
-    return lax.fori_loop(0, steps, propose, (walkers, scores, zero, jnp.bool_(False)))
+    return engine.walk(
+        *args, transition=partial(transition, kernel=transition_kernel), **kwargs
+    )
 
 
 def _kernel(
@@ -222,158 +92,21 @@ def _kernel(
                 )
             return transition_kernel.stage(n, k, limit, tolerance, trace)
 
-    def run(key, points, scores, counts, scales):
-        dtype = points.dtype
-        accumulator = np.dtype(np.float64) if paired else dtype
-        shrink = 1 / jnp.arange(n, n - k, -1, dtype=accumulator)
-        portions = jnp.log(-jnp.expm1(-shrink)) - jnp.cumsum(shrink) + shrink
-        initial = SamplerState(
-            jnp.int32(0),
-            points,
-            scores,
-            jnp.empty((limit, k, points.shape[1] + 1), dtype),
-            jnp.zeros(limit, jnp.int32),
-            jnp.asarray(0, dtype=accumulator),
-            jnp.asarray(-np.inf, dtype=accumulator),
-            jnp.asarray(np.inf, dtype=accumulator),
-            jnp.bool_(False),
-            (
-                jnp.zeros((limit, k, points.shape[1]), dtype),
-                jnp.zeros((limit, k, points.shape[1]), dtype),
-                jnp.zeros((limit, k), jnp.int32),
-            )
-            + (
-                (
-                    jnp.zeros((limit, k, points.shape[1]), dtype),
-                    jnp.zeros((limit, k), jnp.int32),
-                    jnp.zeros(limit, bool),
-                )
-                if slice_limit is not None
-                else ()
-            )
-            if trace
-            else (),
-        )
+    update = None
+    if slice_limit is not None:
+        from .slice_refresh import refresh
 
-        def advance(s):
-            i = s.iteration
-            mix, seed, move = random.split(random.fold_in(key, i), 3)
-            order = jnp.argsort(s.levels)
-            dead = order[:k]
-            boundary = s.levels[dead[-1]]
-            donor_count = (n - k) // 2
-            if paired:
-                # Neighbouring ranks supply one start and one donor.
-                pairs = order[k:].reshape(donor_count, 2)
-                side = random.bernoulli(mix).astype(jnp.int32)
-                pool = pairs[:, side]
-                donors = pairs[:, 1 - side]
-            else:
-                survivors = random.permutation(mix, order[k:])
-                pool = survivors[donor_count:]
-                donors = survivors[:donor_count]
-            starts = pool[random.randint(seed, (k,), 0, pool.size)]
-            x, y, accepted, invalid = _walk(
-                move,
-                s.live[starts],
-                s.levels[starts],
-                s.live[donors],
-                boundary,
-                evaluate,
-                counts[i],
-                scales[i],
-                trace,
-                transition_kernel=transition_kernel,
-            )
-            logs = ()
-            if trace:
-                begin, end, moves = s.trace[:3]
-                extra = ()
-                if slice_limit is not None:
-                    from .slice_refresh import refresh
-
-                    before, draws, faults = s.trace[3:]
-                    original = x
-                    x, y, trials, failed = refresh(
-                        random.fold_in(random.fold_in(key, 0x270000), i),
-                        x,
-                        boundary,
-                        evaluate,
-                        slice_limit,
-                    )
-                    invalid = invalid | failed
-                    extra = (
-                        before.at[i].set(original),
-                        draws.at[i].set(trials),
-                        faults.at[i].set(failed),
-                    )
-                logs = (
-                    begin.at[i].set(s.live[starts]),
-                    end.at[i].set(x),
-                    moves.at[i].set(accepted),
-                ) + extra
-                accepted = accepted.sum(dtype=jnp.int32)
-            if paired:
-                points_next = jnp.concatenate((x, s.live[order[k:]]))
-                levels = jnp.concatenate((y, s.levels[order[k:]]))
-            else:
-                points_next = s.live.at[dead].set(x)
-                levels = s.levels.at[dead].set(y)
-            mass = s.log_mass - jnp.sum(shrink)
-            increment = s.log_mass + jax.scipy.special.logsumexp(
-                s.levels[dead] + portions
-            )
-            integral = jnp.logaddexp(s.log_integral, increment)
-            residual = (
-                mass
-                + jax.scipy.special.logsumexp(levels.astype(accumulator))
-                - jnp.log(jnp.asarray(n, accumulator))
-            )
-            delta = jnp.logaddexp(0.0, residual - integral)
-            rows = jnp.column_stack((s.live[dead], s.levels[dead]))
-            bad = (
-                invalid
-                | ((s.levels[order[k]] <= boundary) & (not paired))
-                | (accepted == 0)
-                | ~jnp.isfinite(delta)
-            )
-            return SamplerState(
-                i + 1,
-                points_next,
-                levels,
-                s.history.at[i].set(rows),
-                s.accepts.at[i].set(accepted),
-                mass,
-                integral,
-                delta,
-                bad,
-                logs,
-            )
-
-        return lax.while_loop(
-            lambda s: (s.iteration < limit) & (s.remaining > tolerance) & ~s.invalid,
-            advance,
-            initial,
-        )
-
-    return jax.jit(run)
-
-
-def _integrate(levels, live_counts, log_volume, rng):
-    # Expected log shrinkage for the main estimate and independent Beta draws for its spread.
-    def terms(loss):
-        return levels + np.log(-np.expm1(-loss)) + loss - np.cumsum(loss, axis=-1)
-
-    log_weights = terms(1.0 / live_counts)
-    norm = logsumexp(log_weights)
-    simulations = []
-    for _ in range(20):
-        losses = rng.standard_exponential((10, len(levels))) / live_counts
-        simulations.extend(logsumexp(terms(losses), axis=1))
-    return (
-        np.exp(log_weights - norm),
-        float(norm + log_volume),
-        float(np.std(simulations)),
+        update = partial(refresh, limit=slice_limit)
+    return engine.kernel(
+        evaluate,
+        n,
+        k,
+        limit,
+        tolerance,
+        trace,
+        paired=paired,
+        refresh=update,
+        move_walk=partial(_walk, transition_kernel=transition_kernel),
     )
 
 
@@ -592,36 +325,14 @@ def sample(
         counts,
         scales.astype(dtype),
     )
-    it = int(state.iteration)
-    if bool(state.invalid):
-        raise ValueError("Invalid density, tied cutoff or stalled constrained walk")
-    if it >= max_iter:
-        raise IterationLimitError(f"Reached {it} batches")
-    order = (
-        slice(None)
-        if whole_stage
-        else np.argsort(np.asarray(state.levels), kind="stable" if paired else None)
-    )
-    live = np.column_stack(
-        (np.asarray(state.live)[order], np.asarray(state.levels)[order])
-    )
-    saved = np.vstack((np.asarray(state.history[:it]).reshape(-1, len(box) + 1), live))
-    sizes = np.r_[np.tile(n_live - np.arange(n_delete), it), np.arange(n_live, 0, -1)]
-    fraction = hits / trials
-    log_volume = math.log(fraction) + np.log(width.astype(float)).sum()
-    weights, log_z, spread = _integrate(
-        saved[:, -1].astype(float), sizes, log_volume, np.random.default_rng(seed + 1)
-    )
-    return Posterior(
-        lo + width * saved[:, :-1],
-        saved[:, -1],
-        weights,
-        log_z,
-        math.hypot(spread, math.sqrt((1 - fraction) / hits)),
-        math.log(fraction),
-        np.asarray(state.accepts[:it]),
-        counts[:it].astype(np.int64) * n_delete,
-        float(state.remaining),
-        hits,
-        trials,
+    return engine.summarize(
+        state,
+        lo,
+        width,
+        counts,
+        hits=hits,
+        trials=trials,
+        rng=np.random.default_rng(seed + 1),
+        paired=paired,
+        whole_stage=whole_stage,
     )

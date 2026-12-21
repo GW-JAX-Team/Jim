@@ -82,8 +82,8 @@ def get_default_sample_transforms(
         detector_frame_sky: Sample ``ra``/``dec`` as ``azimuth``/``zenith`` relative to
             the baseline of ``ifos[0]`` and ``ifos[1]``.
         space: ``"default"`` keeps each parameter in its prior range.
-            ``"unit_cube"`` maps every sampling parameter to [0, 1], as the NS AW
-            sampler requires; it raises if a prior cannot be mapped exactly, e.g.
+            ``"unit_cube"`` maps every sampling parameter to [0, 1], as NS AW and
+            Lightning require. It raises if a prior cannot be mapped exactly, e.g.
             ``t_c`` in the detector frame or a non-isotropic ``ra``/``dec``.
             ``"unbounded"`` maps every sampling parameter to the real line (its
             unit-cube map, then a logit), as the SMC sampler prefers, except the
@@ -379,8 +379,8 @@ def get_default_periodic(
     Args:
         prior: The prior Jim will sample.
         sample_transforms: The sample transforms Jim will use.  If they map onto [0, 1]
-            (``space="unit_cube"`` of ``get_default_sample_transforms``, for the NS AW
-            sampler), the result is the list of names of the unit-cube parameters,
+            (``space="unit_cube"`` of ``get_default_sample_transforms``, for NS AW and
+            Lightning), the result is the list of names of the unit-cube parameters,
             whose bounds are implicit; otherwise it is a dict with bounds.
 
     Returns:

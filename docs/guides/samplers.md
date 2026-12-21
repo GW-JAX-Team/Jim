@@ -14,10 +14,62 @@ samples = jim.get_samples()  # dict[str, np.ndarray] keyed by parameter name
 | Sampler | Algorithm | Evidence | Prior constraint |
 | --- | --- | --- | --- |
 | [flowMC](#flowmc) | normalizing-flow-enhanced MCMC | No | None |
+| [Lightning](#lightning) | Differential-evolution nested sampling | Yes | Uniform prior in the unit cube |
 | [NS AW](#blackjax-ns-aw) | Nested sampling (bilby/dynesty-style acceptance-walk) | Yes | Uniform prior; unit-cube sampling space |
 | [NSS](#blackjax-nss) | Nested slice sampling | Yes | Normalised prior |
 | [SwiG](#blackjax-swig) | Blocked-Gibbs nested slice sampling | Yes | Normalised prior |
 | [SMC](#blackjax-smc) | Sequential Monte Carlo | Yes | Normalised prior |
+
+---
+
+## Lightning
+
+Use `LightningConfig` in `Jim` to sample a scalar JAX log likelihood.
+Jim maps the physical prior to a uniform unit cube, supplies the initial live points and transforms the posterior back to physical parameters.
+Enable double precision and use `get_default_sample_transforms(..., space="unit_cube")` for supported priors.
+The CLI has a [precessing example](cli.md#choose-a-lightning-backend).
+
+You can also use Lightning without a waveform or detector model.
+For example, the density `2x` on the unit interval has log evidence zero and posterior mean 2/3.
+
+```python
+import jax
+import jax.numpy as jnp
+from jimgw.samplers import LightningConfig, build_sampler
+
+jax.config.update("jax_enable_x64", True)
+
+def log_prior(x):
+    return jnp.where(jnp.all((x >= 0) & (x <= 1)), 0.0, -jnp.inf)
+
+def log_likelihood(x):
+    return jnp.log(2 * x[0])
+
+config = LightningConfig(n_live=128, n_delete=32, steps=40)
+sampler = build_sampler(
+    config,
+    n_dims=1,
+    log_prior_fn=log_prior,
+    log_likelihood_fn=log_likelihood,
+    log_posterior_fn=lambda x: log_prior(x) + log_likelihood(x),
+)
+init_key, walk_key = jax.random.split(jax.random.key(42))
+live = jax.random.uniform(init_key, (config.n_live, 1))
+sampler.sample(walk_key, live)
+print(sampler.get_samples()["samples"].mean())
+print(sampler.get_diagnostics()["log_Z"])
+```
+
+Draw live points from the normalized prior strictly inside the cube.
+Initial log likelihoods must be finite.
+Each iteration removes the lowest-scoring points, splits the survivors into starting points and donors by rank, then runs constrained differential-evolution walks.
+Lightning uses the removed points and the terminal live set for evidence integration and returns equal-weight draws by systematic resampling.
+The reported `log_Z_error` measures the spread from simulated prior-volume shrinkage.
+It excludes uncertainty from incomplete mixing, which you can investigate with independent seeds.
+
+To support another waveform, connect it to Jim's waveform and likelihood builders and supply its required parameters and priors.
+The sampler sees only a vector of coordinates and a scalar log likelihood.
+The [staged native pipeline](cli.md#fast-aligned-analyses) shares the sampling loop and quadrature but requires its own waveform implementation and validation.
 
 ---
 
@@ -250,7 +302,8 @@ Key parameters:
 
 ## Checkpointing and resuming
 
-All samplers support checkpoint/resume so long-running jobs can survive interruptions.
+flowMC and the BlackJAX samplers support checkpoint and resume.
+Lightning currently runs without checkpoints.
 Set `checkpoint_dir` to a directory and `checkpoint_interval` to the minimum wall-clock seconds between writes:
 
 ```python
@@ -304,7 +357,7 @@ The same fields work identically for `FlowMCConfig`, `BlackJAXNSAWConfig`, `Blac
 >
 > If you switch sampler backends or their settings between runs, point `checkpoint_dir` at a new, empty directory to avoid silently discarding an existing checkpoint.
 
-When using the [CLI](cli.md), checkpointing is enabled automatically (600 s, writing to `output.dir`).
+For these checkpoint-capable samplers, the [CLI](cli.md) enables checkpointing automatically (600 s, writing to `output.dir`).
 Set `checkpoint_interval = 0` in the `[sampler]` block to opt out.
 
 ---
@@ -322,7 +375,7 @@ jim = Jim(
 )
 ```
 
-BlackJAX NS AW operates in `[0, 1]` per dimension, so it takes a plain list of sampling-space parameter names:
+BlackJAX NS AW and Lightning operate in `[0, 1]` per dimension and take a list of sampling-space parameter names.
 
 ```python
 jim = Jim(

@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import jax
@@ -248,8 +249,36 @@ def register_exact(path, backend):
     return name
 
 
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, eq=False)
+class _ExactScores:
+    """Keep the handler static and pass all event data as runtime operands."""
+
+    target: str = field(metadata={"static": True})
+    operands: tuple[jax.Array, ...]
+
+    @jax.jit
+    def __call__(self, points):
+        pts = jnp.asarray(points, dtype=jnp.float64)
+        if pts.ndim != 2 or not pts.shape[0] or pts.shape[1] != 10:
+            raise ValueError("Expected (M, 10) physical coordinate array")
+        call = jax.ffi.ffi_call(
+            self.target,
+            jax.ShapeDtypeStruct((pts.shape[0],), jnp.float64),
+        )
+        return call(pts, *self.operands)
+
+    def lower(self, points):
+        """Bind this event for callers compiling a points-only executable."""
+        return jax.jit(self).lower(points)
+
+
 def exact_likelihood(model, target, *, phase_fallback=False):
-    """Batched fp64 dense scores. Invalid calibration is fatal by default."""
+    """Batched fp64 dense scores. Invalid calibration is fatal by default.
+
+    Construct one scorer per event. Reuse the registered target to share the
+    compiled program across events with the same array shapes and dtypes.
+    """
     from ripplegw.waveforms.cbc import aligned
 
     if (
@@ -301,17 +330,8 @@ def exact_likelihood(model, target, *, phase_fallback=False):
     rd = jnp.asarray(aligned.tables.QNMData_fRD, dtype=jnp.float64)
     damp = jnp.asarray(aligned.tables.QNMData_fdamp, dtype=jnp.float64)
 
-    def evaluate(points):
-        pts = jnp.asarray(points, dtype=jnp.float64)
-        if pts.ndim != 2 or not pts.shape[0] or pts.shape[1] != 10:
-            raise ValueError("Expected (M, 10) physical coordinate array")
-        call = jax.ffi.ffi_call(
-            target,
-            jax.ShapeDtypeStruct((pts.shape[0],), jnp.float64),
-        )
-        return call(pts, config, meta, freq, data, weight, basis, sigma, rd, damp)
-
-    return jax.jit(evaluate)
+    operands = (config, meta, freq, data, weight, basis, sigma, rd, damp)
+    return _ExactScores(target, operands)
 
 
 def validate_walk(target, waveform, bins, kernels):

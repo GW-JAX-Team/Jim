@@ -179,6 +179,39 @@ def test_exact_likelihood_matches_jax(fast_lib, tidal):
     )
 
 
+def test_exact_reuses_program_across_events(fast_lib):
+    """Same layout and target can reuse code, even when the strain changes."""
+    settings, f, data, psd, truth = _detector_band()
+    quiet = {name: np.zeros_like(h) for name, h in data.items()}
+    first = likelihood.from_band(settings, f, data, psd, fixed_geometry=True)
+    second = likelihood.from_band(settings, f, quiet, psd, fixed_geometry=True)
+    target = native.register_exact(fast_lib, BACKEND)
+    other_target = native.register_exact(fast_lib, BACKEND)
+    points = truth[None, :]
+
+    original = native.exact_likelihood(first, target)
+    changed = native.exact_likelihood(second, target)
+    fresh = native.exact_likelihood(second, other_target)
+    score = np.asarray(original(points))
+    expected = np.asarray(fresh(points))
+    assert score.dtype == expected.dtype == np.float64
+    assert np.isfinite([score, expected]).all()
+    assert score[0] != expected[0]
+    with jax.no_tracing():
+        np.testing.assert_array_equal(changed(points), expected)
+        np.testing.assert_array_equal(original(points), score)
+
+    for fn, handler in ((changed, target), (fresh, other_target)):
+        lowered = fn.lower(points)
+        assert handler in lowered.as_text()
+        np.testing.assert_array_equal(lowered.compile()(points), expected)
+    pair = np.repeat(points, 2, axis=0)
+    np.testing.assert_array_equal(changed(pair), np.repeat(expected, 2))
+    for bad in (truth, pair[:, :-1], pair[:0]):
+        with pytest.raises(ValueError, match="physical coordinate array"):
+            changed(bad)
+
+
 def test_exact_strict_invalid_shift(fast_lib):
     """Distinguish a failed strict expansion from explicit phase fallback."""
     settings, f, data, psd, truth = _detector_band(tidal=True)
@@ -186,11 +219,16 @@ def test_exact_strict_invalid_shift(fast_lib):
     target = native.register_exact(fast_lib, BACKEND)
     truth[4], truth[7] = 20.1, 0.05
     assert np.isnan(model.log_likelihood(truth))
-    assert np.isnan(native.exact_likelihood(model, target)(truth[None, :])[0])
+    strict = native.exact_likelihood(model, target)
+    assert np.isnan(strict(truth[None, :])[0])
     fallback = native.exact_likelihood(model, target, phase_fallback=True)
     expected = model.calibration(model.point(truth)).phase_fallback()
     assert np.isfinite(expected)
-    np.testing.assert_allclose(fallback(truth[None, :]), expected, rtol=0, atol=1e-8)
+    with jax.no_tracing():
+        np.testing.assert_allclose(
+            fallback(truth[None, :]), expected, rtol=0, atol=1e-8
+        )
+        assert np.isnan(np.asarray(strict(truth[None, :]))[0])
     model.settings["waveform"] = "IMRPhenomD"
     with pytest.raises(ValueError, match="waveform"):
         native.exact_likelihood(model, target)

@@ -428,6 +428,7 @@ from ripplegw.waveforms.cbc import native as waveform
 backend = "cpu"
 with TemporaryDirectory() as build:
     library = fused.compile_native(build, backend, waveform=True, fast=True)
+    exact_kernel = density.register_exact(library, backend)
     result = staged.run(
         settings, frequencies, data, psd,
         seed=seed,
@@ -438,7 +439,7 @@ with TemporaryDirectory() as build:
         waveform_kernel=waveform.register(library, backend),
         density_kernels=density.register(library, backend),
         walk_kernel=density.register_walk(library, backend, stage=True),
-        exact_kernel=density.register_exact(library, backend),
+        exact_kernel=exact_kernel,
         banded=True,
     )
     corrected = result.correction
@@ -447,6 +448,13 @@ with TemporaryDirectory() as build:
 For CUDA, set `backend = "cuda"` and supply the GPU architecture to `compile_native`.
 To run a small self-contained example, see `tests/integration/test_fast_aligned.py`.
 It constructs both signals in memory and checks the initial scores against a separate native walk.
+
+When running several analyses in one Python process, register the library once and pass the same `exact_kernel` to each `staged.run` call.
+JAX can then reuse the compiled dense likelihood for matching array shapes and dtypes on the same device.
+Jim supplies the current strain, weights, calibration and event settings on each call.
+Changing the batch size, frequency grid length or detector count can require a new compilation.
+This reuse applies to dense refits and reweighting. The search and sampling stages can still compile separately.
+Separate `jim-run` processes do not share this in-memory cache.
 
 #### Native walk and stage limits
 

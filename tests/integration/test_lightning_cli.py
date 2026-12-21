@@ -41,6 +41,17 @@ def test_generic_validation(tmp_path):
     assert "lightning" in result.output
 
 
+def test_replacing_full_sampler_table_preserves_time_prior_check(tmp_path):
+    raw = tomllib.loads(FIXTURE.read_text())
+    raw["sampler"] = {"type": "lightning"}
+    rejected = check(tmp_path, raw)
+    assert rejected.exit_code == 2 and "detector_frame_time = false" in rejected.output
+    raw["sampling"] = {"detector_frame_time": False}
+    result = check(tmp_path, raw)
+    assert result.exit_code == 0, result.output
+    assert "lightning" in result.output and "(jax)" in result.output
+
+
 @pytest.mark.parametrize("name", ["lightning", "aligned"])
 def test_profile_mismatch(tmp_path, name):
     raw = tomllib.loads(FIXTURE.read_text())
@@ -48,6 +59,55 @@ def test_profile_mismatch(tmp_path, name):
     result = check(tmp_path, raw)
     assert result.exit_code == 2
     assert name in result.output and "standard" in result.output
+    assert "validation errors for" not in result.output
+    assert 'backend = "jax"' in result.output
+    if name == "lightning":
+        assert "n_chains" in result.output and "[sampler]" in result.output
+    else:
+        assert "native" in result.output.lower()
+
+
+def test_invalid_lightning_value_preserves_field_error(tmp_path):
+    raw = standard()
+    raw["sampler"]["steps"] = 0
+    result = check(tmp_path, raw)
+    assert result.exit_code == 2
+    assert "sampler.lightning.steps" in result.output
+    assert "greater than or equal to 1" in result.output
+    assert "other samplers" not in result.output
+    raw["sampler"]["n_chains"] = 2
+    result = check(tmp_path, raw)
+    assert result.exit_code == 2
+    assert "n_chains" in result.output and "sampler.lightning.steps" in result.output
+    assert "greater than or equal to 1" in result.output
+
+
+@pytest.mark.parametrize("name", ["flowmc", "unknown-name"])
+def test_native_profile_with_wrong_sampler(tmp_path, name):
+    path = tmp_path / "conditioned.toml"
+    runner = CliRunner()
+    result = runner.invoke(app, ["--init", str(path), "--profile", "aligned-bbh"])
+    assert result.exit_code == 0
+    raw = tomllib.loads(path.read_text())
+    raw["sampler"]["type"] = name
+    path.write_text(tomli_w.dumps(raw))
+    for args in (["--check"], []):
+        result = runner.invoke(app, [str(path), *args])
+        assert result.exit_code == 2
+        assert name in result.output and "native" in result.output.lower()
+        assert 'type = "lightning"' in result.output
+        assert "validation errors for" not in result.output
+        assert raw["data"]["path"] not in result.output
+
+
+def test_unknown_backend_on_native_alias(tmp_path):
+    raw = standard()
+    raw["sampler"].update(type="aligned", backend="metal")
+    result = check(tmp_path, raw)
+    assert result.exit_code == 2
+    assert "aligned" in result.output and "metal" in result.output
+    assert "cpu" in result.output and "cuda" in result.output
+    assert "jax" not in result.output.lower()
 
 
 def test_native_model_mismatch(tmp_path):

@@ -208,15 +208,23 @@ def run(
         cfg = PipelineConfig.model_validate(raw)
     except ValidationError as exc:
         sampler = raw.get("sampler")
+        errors = exc.errors()
         if (
             isinstance(sampler, dict)
             and sampler.get("type") == "lightning"
-            and any(err["loc"][:1] == ("sampler",) for err in exc.errors())
+            and all(
+                err["loc"][:1] == ("sampler",) and err["type"] == "extra_forbidden"
+                for err in errors
+            )
         ):
+            fields = ", ".join(sorted(str(err["loc"][-1]) for err in errors))
             typer.echo(
-                "The standard 'lightning' schema uses n_live, n_delete and steps. Remove settings from other samplers.",
+                f"The standard Lightning schema rejects these [sampler] fields: {fields}. "
+                'Replace the [sampler] table with type = "lightning", backend = "jax" '
+                "and optional settings such as n_live, n_delete and steps.",
                 err=True,
             )
+            raise typer.Exit(code=2) from exc
         typer.echo(f"Config validation error:\n{exc}", err=True)
         raise typer.Exit(code=2) from exc
 
@@ -374,18 +382,29 @@ def _uses_native_profile(raw: dict) -> bool:
     from jimgw.cli._config import LightningSamplerType
 
     sampler = raw.get("sampler")
-    if not isinstance(sampler, dict) or sampler.get("type") not in get_args(
-        LightningSamplerType
-    ):
+    if not isinstance(sampler, dict):
         return False
-    name = sampler["type"]
+    name = sampler.get("type")
+    standard = "likelihood" in raw
+    if name not in get_args(LightningSamplerType):
+        if not standard and {"pilot", "final"} <= sampler.keys():
+            typer.echo(
+                f"Sampler type {name!r} is incompatible with a native profile. "
+                'Use type = "lightning" and backend = "cpu" or "cuda". '
+                "For a standard configuration, supply a [likelihood] section "
+                "and replace the native [sampler] table.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        return False
     from jimgw.cli._aligned import NATIVE_NETWORK_SIZES
 
     backends = tuple(NATIVE_NETWORK_SIZES)
     backend = sampler.get("backend", "jax")
     if backend not in ("jax", *backends):
+        choices = backends if name == "aligned" else ("jax", *backends)
         typer.echo(
-            f"Unknown {name} backend {backend!r}. Choose jax, {', '.join(backends)}.",
+            f"Unknown {name} backend {backend!r}. Choose {', '.join(choices)}.",
             err=True,
         )
         raise typer.Exit(code=2)
@@ -396,7 +415,6 @@ def _uses_native_profile(raw: dict) -> bool:
         )
         raise typer.Exit(code=2)
     native = name == "aligned" or backend in backends
-    standard = "likelihood" in raw
     if native == standard:
         typer.echo(
             f'Sampler "{name}" has incompatible settings. The standard schema requires '

@@ -54,6 +54,31 @@ def _gram(table, transform):
     return packed
 
 
+def fast_prior(band):
+    """Pack the ten-node calibration priors used by the fast walk."""
+    sites = len(band.basis)
+    sigmas = np.asarray(band.sigmas)
+    if (
+        sites not in (2, 3)
+        or any(b.shape != (len(band.grid), 10) for b in band.basis)
+        or sigmas.shape != (20 * sites,)
+        or not np.isfinite(sigmas).all()
+        or np.any(sigmas <= 0)
+    ):
+        raise ValueError("Fast walks require ten-node banded tables")
+    metadata = []
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        for pair in sigmas.reshape(sites, 2, 10):
+            setup = _prior(10, 10, pair)
+            if setup is None:
+                raise ValueError("Invalid fast calibration prior")
+            metadata.append(setup[1].reshape(20, 10))
+        packed = np.asarray(metadata, dtype=np.float32)
+    if not np.isfinite(packed).all():
+        raise ValueError("Nonfinite fast calibration prior")
+    return packed
+
+
 def convert(tables, sigmas):
     """Return local tables and prior metadata, or None for dense fallback."""
     size = max(m.shape[1] for m, _, _ in tables) - 1

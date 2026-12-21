@@ -440,6 +440,10 @@ def test_fast_walk_and_stage(fast_lib, tidal, sites, monkeypatch):
             np.testing.assert_array_equal(result, replay)
         return result
 
+    def unexpected_moments(*args, **kwargs):
+        pytest.fail("Fast sampling constructed general calibration moments")
+
+    monkeypatch.setattr(binning, "moments", unexpected_moments)
     monkeypatch.setattr(native, "prepare_walk", capture)
     monkeypatch.setattr(staged._Execution, "__call__", audit)
     # End-to-end staged.run using fast stage + fused exact likelihood.
@@ -469,6 +473,16 @@ def test_fast_walk_and_stage(fast_lib, tidal, sites, monkeypatch):
     assert np.isfinite(result.correction.log_evidence)
     assert result.correction.ess_fraction > 0.90
     assert len(seen) >= 2
+
+    grid, meta = binning.fast_pilot(model, fid, wf_target)
+    direct = native.prepare_walk(
+        walk_target, 4, chart, bounds, grid, banded=True, fast_meta=meta
+    )
+    for new, old in zip(direct.buffers, walk.buffers, strict=True):
+        assert new.dtype == old.dtype
+        np.testing.assert_array_equal(new, old)
+    with pytest.raises(ValueError, match="banded fast walk"):
+        native.prepare_walk(walk_target, 4, chart, bounds, grid, fast_meta=meta)
 
 
 @pytest.mark.parametrize("edges", [64, 566, 1024])
@@ -561,6 +575,45 @@ def test_aligned_cli_posterior(tmp_path, sampler_type):
         assert rows["error"] == report["log_evidence_error"]
     again = runner.invoke(app, [str(config)])
     assert again.exit_code == 2 and "already exists" in again.output
+
+
+def test_fast_three_site_prior():
+    """Compare local prior packing and compact inputs without launching a walk."""
+    from dataclasses import replace
+
+    from jimgw.core.single_event.aligned import local_spline
+
+    settings, f, data, psd, truth = _detector_band(tidal=True, sites=3)
+    for i, detector in enumerate(settings["detectors"], 1):
+        settings["calibration"][detector]["sigma_A"] *= i
+    model = likelihood.from_band(settings, f, data, psd, fixed_geometry=True)
+    band = model.band
+    fid = staged.point_fiducial(model, truth)
+    tables, summaries = [], []
+    binning.pilot_tables(model, fid, walk_tables=tables, fast_tables=summaries)
+    prior = local_spline.convert(tables[2], band.sigmas)[1]
+    direct = local_spline.fast_prior(band)
+    assert direct.shape == (3, 20, 10)
+    np.testing.assert_array_equal(direct, prior.astype(np.float32))
+    grid, meta = binning.fast_pilot(model, fid, None)
+    a = native._fast_pack(grid, meta, settings)
+    b = native._fast_pack(tables[0], summaries[0], settings)
+    for new, old in zip(a, b, strict=True):
+        np.testing.assert_array_equal(new, old)
+    for sigmas in (
+        band.sigmas[:-1],
+        band.sigmas.at[20].set(0),
+        band.sigmas.at[-1].set(np.nan),
+    ):
+        with pytest.raises(ValueError, match="ten-node"):
+            local_spline.fast_prior(band._replace(sigmas=sigmas))
+    with pytest.raises(ValueError, match="ten-node"):
+        local_spline.fast_prior(
+            band._replace(basis=(*band.basis[:2], band.basis[2][:, :-1]))
+        )
+    invalid = band._replace(weights=(band.weights[0].at[-1].set(0), *band.weights[1:]))
+    with pytest.raises(ValueError, match="Invalid adaptive bin"):
+        binning.fast_pilot(replace(model, band=invalid), fid, None)
 
 
 @pytest.mark.parametrize("tidal", [False, True])

@@ -952,14 +952,18 @@ def prepare_walk(
     chart,
     bounds,
     grid,
-    references,
-    tables,
+    references=None,
+    tables=None,
     *,
     banded=False,
     speculative=False,
     fast_meta=None,
 ):
-    """Pad unequal detector bases and pack read-only tables once per stage."""
+    """Pack read-only tables once per stage.
+
+    For a banded fast walk, pass the grid and fast_meta from fast_pilot.
+    Other walks require the references and tables from pilot_tables.
+    """
     if (
         not isinstance(target, str)
         or not target.startswith(("aligned_walk_", "aligned_stage_"))
@@ -996,21 +1000,29 @@ def prepare_walk(
             *fit_data,
         ]
     )
-    k = max(m.shape[1] for m, _, _ in tables)
+    fast = is_fast_target(target)
+    if tables is None and (not fast or references is not None or not banded):
+        raise ValueError("Compact summaries require a banded fast walk")
     sigmas = base.model.band.sigmas
     if type(speculative) is not bool:
         raise TypeError("Expected boolean speculative walk flag")
     if type(banded) is not bool:
         raise TypeError("Expected boolean banded solver flag")
     metadata = None
-    if banded:
-        from .local_spline import convert
+    if tables is None:
+        from .local_spline import fast_prior
 
-        local = convert(tables, sigmas)
-        if local is not None:
-            tables, metadata = local
+        metadata = fast_prior(base.model.band)
+        k = 11
+    else:
+        k = max(m.shape[1] for m, _, _ in tables)
+        if banded:
+            from .local_spline import convert
+
+            local = convert(tables, sigmas)
+            if local is not None:
+                tables, metadata = local
     split = target.startswith(("aligned_walk_cuda_split_", "aligned_stage_cuda_split_"))
-    fast = is_fast_target(target)
     pipeline = _pipeline(target)
     if (pipeline or fast) and (fit_data or speculative):
         raise ValueError("Pipeline requires a chirp shift and a single candidate")
@@ -1033,6 +1045,8 @@ def prepare_walk(
             sigma_f32,
             1,
         )
+    if references is None or tables is None:
+        raise ValueError("General walks require references and calibration tables")
     data = []
     sigma = []
     offset = 0

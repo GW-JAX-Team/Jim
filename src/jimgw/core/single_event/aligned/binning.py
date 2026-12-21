@@ -35,8 +35,7 @@ def _usable(fid, weights, allow_cutoff):
     return np.any(active & (weights > 0))
 
 
-def moments(fid, weights, data, basis, idx, *, allow_cutoff=False):
-    """Integrate the nodal interpolation functions and all pairwise calibration products."""
+def _moment_inputs(fid, weights, data, basis, idx, allow_cutoff):
     fid = np.asarray(fid)
     weights = np.asarray(weights)
     data = np.asarray(data)
@@ -66,6 +65,15 @@ def moments(fid, weights, data, basis, idx, *, allow_cutoff=False):
         or not _usable(fid, weights, allow_cutoff)
     ):
         raise ValueError("Invalid adaptive bin inputs")
+    return fid, weights, data, basis, idx
+
+
+def moments(fid, weights, data, basis, idx, *, allow_cutoff=False):
+    """Integrate the nodal interpolation functions and all pairwise calibration products."""
+    fid, weights, data, basis, idx = _moment_inputs(
+        fid, weights, data, basis, idx, allow_cutoff
+    )
+    n = len(fid)
     grid = np.arange(n)
     owner = np.searchsorted(idx[1:-1], grid, side="right")
     u = (grid - idx[owner]) / np.diff(idx)[owner]
@@ -396,9 +404,10 @@ def _fast_bin_summaries(model, fid, amp_full, phase_full, times, idx):
     bins_ab = []
     bins_uv = []
     log_f_eff = []
-    for h, w, d in zip(fid, band.weights, band.data, strict=True):
-        w_np = np.asarray(w, dtype=np.float64)
-        d_np = np.asarray(d, dtype=np.complex128)
+    for h, w, d, basis in zip(fid, band.weights, band.data, band.basis, strict=True):
+        _, w_np, d_np, _, _ = _moment_inputs(
+            h, w, d, basis, idx, model.settings["lambda_max"] is None
+        )
         m = w_np * np.conj(d_np) * h
         alpha = np.add.reduceat(m * om, idx[:-1])
         beta = np.add.reduceat(m * u, idx[:-1])
@@ -416,6 +425,52 @@ def _fast_bin_summaries(model, fid, amp_full, phase_full, times, idx):
     return (amp_full[idx], phase_full[idx], times, bins_ab, bins_uv, log_f_eff)
 
 
+def _pilot_inputs(model, fiducial, compiled_fiducial, waveform_kernel, parts):
+    if model.product_kernel is not None:
+        raise ValueError("Binned pilots require portable dense products")
+    idx = phase_edges(model.band.grid, tidal=model.settings["lambda_max"] is not None)
+    if len(idx) == len(model.band.grid):
+        return idx, None
+    fid_kwargs = {}
+    if compiled_fiducial:
+        fid_kwargs["compiled_fiducial"] = True
+    if waveform_kernel is not None:
+        fid_kwargs["waveform_kernel"] = waveform_kernel
+    if parts:
+        fid, amp_full, phase_full, times = detector_fiducials(
+            model, fiducial, return_parts=True, **fid_kwargs
+        )
+    else:
+        fid = detector_fiducials(model, fiducial, **fid_kwargs)
+        amp_full = phase_full = times = None
+    if not np.isfinite(fid).all():
+        return idx, None
+    # A PhenomD reference can terminate inside the measured band.
+    cutoff = bool(np.any(fid == 0))
+    if cutoff and (
+        model.settings["lambda_max"] is not None
+        or not all(
+            _usable(h, np.asarray(w), True)
+            for h, w in zip(fid, model.band.weights, strict=True)
+        )
+    ):
+        return idx, None
+    summary = (
+        _fast_bin_summaries(model, fid, amp_full, phase_full, times, idx)
+        if parts
+        else None
+    )
+    return idx, (fid, cutoff, summary)
+
+
+def fast_pilot(model, fiducial, waveform_kernel):
+    """Return the edge grid and compact summaries for a native fast walk."""
+    idx, inputs = _pilot_inputs(model, fiducial, False, waveform_kernel, True)
+    if inputs is None:
+        raise ValueError("No usable binned likelihood")
+    return model.band.grid[idx], inputs[2]
+
+
 def pilot_tables(
     model,
     fiducial,
@@ -429,30 +484,14 @@ def pilot_tables(
     fast_tables=None,
 ):
     """Return edge indices and a diagnostic likelihood or None for dense fallback."""
-    if model.product_kernel is not None:
-        raise ValueError("Binned pilots require portable dense products")
-    idx = phase_edges(model.band.grid, tidal=model.settings["lambda_max"] is not None)
-    if len(idx) == len(model.band.grid):
+    idx, inputs = _pilot_inputs(
+        model, fiducial, compiled_fiducial, waveform_kernel, fast_tables is not None
+    )
+    if inputs is None:
         return idx, None
-    if compiled_fiducial or waveform_kernel is not None or fast_tables is not None:
-        fid_kwargs = {}
-        if compiled_fiducial:
-            fid_kwargs["compiled_fiducial"] = True
-        if waveform_kernel is not None:
-            fid_kwargs["waveform_kernel"] = waveform_kernel
-        if fast_tables is not None:
-            fid_kwargs["return_parts"] = True
-            fid, amp_full, phase_full, times = detector_fiducials(
-                model, fiducial, **fid_kwargs
-            )
-        else:
-            fid = detector_fiducials(model, fiducial, **fid_kwargs)
-            amp_full = phase_full = times = None
-    else:
-        fid = detector_fiducials(model, fiducial)
-        amp_full = phase_full = times = None
-    if not np.isfinite(fid).all():
-        return idx, None
+    fid, cutoff, summary = inputs
+    if fast_tables is not None:
+        fast_tables.append(summary)
     sum_kwargs = {}
     if phase_fallback:
         sum_kwargs["phase_fallback"] = True
@@ -462,24 +501,8 @@ def pilot_tables(
         sum_kwargs["density_kernels"] = density_kernels
     if walk_tables is not None:
         sum_kwargs["walk_tables"] = walk_tables
-    if np.any(fid == 0):
-        # A PhenomD reference can terminate inside the measured band.
-        # Keep the zero ratio at inactive nodes and zero moments
-        # on the tail. This deliberately drops any candidate-only tail.
-        if model.settings["lambda_max"] is not None or not all(
-            _usable(h, np.asarray(w), True)
-            for h, w in zip(fid, model.band.weights, strict=True)
-        ):
-            return idx, None
-        if fast_tables is not None:
-            fast_tables.append(
-                _fast_bin_summaries(model, fid, amp_full, phase_full, times, idx)
-            )
-        return idx, _summarize(model, fid, idx, allow_cutoff=True, **sum_kwargs)
-    if fast_tables is not None:
-        fast_tables.append(
-            _fast_bin_summaries(model, fid, amp_full, phase_full, times, idx)
-        )
+    if cutoff:
+        sum_kwargs["allow_cutoff"] = True
     return idx, _summarize(model, fid, idx, **sum_kwargs)
 
 

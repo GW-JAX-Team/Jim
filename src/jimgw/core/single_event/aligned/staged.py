@@ -476,10 +476,14 @@ def run(
         last = index == len(plans) - 1
         density = model.log_density
         walk_tables = []
-        fast_tables = []
+        fast_meta = None
         score = None
         bins = None
-        if binned_reweight or (not last and pilot_factory is not None):
+        if is_fast_walk:
+            grid, fast_meta = binning.fast_pilot(model, fid, waveform_kernel)
+            walk_tables.append(grid)
+            bins = len(grid) - 1
+        elif binned_reweight or (not last and pilot_factory is not None):
             if binned_reweight:
                 options = {} if bin_kernel is None else {"bin_kernel": bin_kernel}
                 if compiled_fiducial:
@@ -488,10 +492,6 @@ def run(
                     options["density_kernels"] = density_kernels
                 if walk_kernel is not None:
                     options["walk_tables"] = walk_tables
-                if is_fast_walk:
-                    options["fast_tables"] = fast_tables
-                    if waveform_kernel is not None:
-                        options["waveform_kernel"] = waveform_kernel
                 edges, score = binning.pilot_tables(
                     model, fid, phase_fallback=True, **options
                 )
@@ -518,7 +518,11 @@ def run(
                 )
             if detector_frame:
                 chart, bounds = coordinates.detector_chart(chart, bounds)
-            if density_kernels is None:
+            if is_fast_walk:
+                # The fast walk owns both initialization and replacement scores.
+                def density(c):
+                    raise RuntimeError("Fast walk requires native scoring")
+            elif density_kernels is None:
                 density = partial(chart.pullback, physical=density)
             else:
                 assert score is not None
@@ -545,7 +549,7 @@ def run(
                 *walk_tables,
                 banded=banded,
                 speculative=speculative,
-                fast_meta=fast_tables[0] if is_fast_walk else None,
+                fast_meta=fast_meta,
             )
             walk_layout = (transition.banded, transition.candidates)
         execute = _Execution(

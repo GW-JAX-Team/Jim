@@ -117,3 +117,141 @@ def test_standard_pipeline(tmp_path, monkeypatch):
         np.testing.assert_allclose(
             samples["s1_x"] + samples["s2_y"], samples["log_likelihood"], atol=1e-14
         )
+
+
+def test_registered_waveform_and_requested_sites(tmp_path, monkeypatch):
+    """The CLI honors a newly registered frequency-domain CBC and detector order."""
+    import ripplegw
+
+    from jimgw.cli._config import PipelineConfig
+    from jimgw.cli._waveform import build_waveform
+
+    cls = ripplegw.WAVEFORM_REGISTRY["IMRPhenomPv2"]
+    monkeypatch.setitem(ripplegw.WAVEFORM_REGISTRY, "ExamplePrecessing", cls)
+    raw = standard()
+    raw["waveform"].update(approximant="ExamplePrecessing", f_ref=23.0)
+    raw["data"]["detectors"] = ["L1", "H1"]
+    result = check(tmp_path, raw)
+    assert result.exit_code == 0, result.output
+    assert "ExamplePrecessing" in result.output and "L1, H1" in result.output
+    cfg = PipelineConfig.model_validate(raw)
+    model = build_waveform(cfg.waveform)
+    assert isinstance(model, cls)
+    assert model.f_ref == 23.0
+
+
+def test_discover_lightning_options():
+    import ripplegw
+
+    result = CliRunner().invoke(app, ["--lightning-options"])
+    assert result.exit_code == 0, result.output
+    for name in ripplegw.list_waveforms(source_type="cbc", domain="FD"):
+        assert name in result.output
+    assert "SineGaussian" not in result.output
+    for label in ("jax", "cpu", "cuda", "H1", "L1", "V1", "ET", "ET_2L", "CE"):
+        assert label in result.output
+
+
+@pytest.mark.parametrize("backend", ["metal", "JAX", "gpu", ""])
+def test_backend_error_names_bad_value(tmp_path, backend):
+    raw = standard()
+    raw["sampler"]["backend"] = backend
+    result = check(tmp_path, raw)
+    assert result.exit_code == 2
+    assert repr(backend) in result.output and "backend" in result.output
+    assert "jax" in result.output and "cpu" in result.output and "cuda" in result.output
+
+
+@pytest.mark.parametrize("name", ["SineGaussian", "NoSuchModel", ""])
+def test_unsupported_model(tmp_path, name):
+    raw = standard()
+    raw["waveform"]["approximant"] = name
+    result = check(tmp_path, raw)
+    assert result.exit_code == 2
+    assert repr(name) in result.output and "frequency-domain" in result.output
+
+
+@pytest.mark.parametrize("names", [[], ["H1", "K9"], ["H1", "H1"]])
+def test_bad_names(tmp_path, names):
+    raw = standard()
+    raw["data"]["detectors"] = names
+    result = check(tmp_path, raw)
+    assert result.exit_code == 2 and "detector" in result.output.lower()
+
+
+def test_missing_spin_detected_before_loading(tmp_path):
+    raw = standard()
+    del raw["prior"]["s2_y"]
+    raw["data"]["strain_files"]["L1"] = "missing.npz"
+    for args in (["--check"], []):
+        path = tmp_path / "event.toml"
+        path.write_text(tomli_w.dumps(raw))
+        result = CliRunner().invoke(app, [str(path), *args])
+        assert result.exit_code == 2, result.output
+        assert "IMRPhenomPv2" in result.output and "s2_y" in result.output
+        assert "missing.npz" not in result.output
+
+
+def test_native_rejects_site_before_file_read(tmp_path):
+    path = tmp_path / "native.toml"
+    assert (
+        CliRunner()
+        .invoke(app, ["--init", str(path), "--profile", "aligned-bbh"])
+        .exit_code
+        == 0
+    )
+    raw = tomllib.loads(path.read_text())
+    raw["data"]["detectors"] = ["V1", "CE"]
+    result = check(tmp_path, raw)
+    assert result.exit_code == 2
+    assert "CE" in result.output and "native" in result.output.lower()
+    assert "H1" in result.output and "L1" in result.output and "V1" in result.output
+
+
+@pytest.mark.parametrize("model", ["IMRPhenomXPHM", "IMRPhenomPv2"])
+def test_extended_network(tmp_path, model):
+    raw = standard()
+    raw["waveform"]["approximant"] = model
+    raw["data"]["detectors"] = ["CE", "ET"]
+    for field in ("strain_files", "psd_files"):
+        raw["data"][field] = {d: f"{d}.npz" for d in ("CE", "ET1", "ET2", "ET3")}
+    result = check(tmp_path, raw)
+    assert result.exit_code == 0, result.output
+    assert "CE, ET1, ET2, ET3" in result.output and model in result.output
+
+
+def test_native_site_order(tmp_path):
+    from jimgw.core.single_event.aligned.likelihood import network
+
+    path = tmp_path / "native.toml"
+    assert (
+        CliRunner()
+        .invoke(app, ["--init", str(path), "--profile", "aligned-gwosc"])
+        .exit_code
+        == 0
+    )
+    raw = tomllib.loads(path.read_text())
+    raw["data"]["detectors"] = ["V1", "L1"]
+    result = check(tmp_path, raw)
+    assert result.exit_code == 0, result.output
+    assert "V1, L1" in result.output
+    assert [d.name for d in network(["V1", "L1"], fixed_geometry=True)] == ["V1", "L1"]
+    with pytest.raises(ValueError, match="CE"):
+        network(["V1", "CE"])
+
+
+def test_lightning_fixed_input_and_marginalization(tmp_path):
+    raw = standard()
+    del raw["prior"]["d_L"]
+    raw["likelihood"]["fixed_parameters"] = {"d_L": 430.0}
+    raw["data"]["detectors"] = ["H1"]
+    for key in ("strain_files", "psd_files"):
+        del raw["data"][key]["L1"]
+    result = check(tmp_path, raw)
+    assert result.exit_code == 0, result.output
+    raw["waveform"]["approximant"] = "IMRPhenomD"
+    for name in ("s1_x", "s1_y", "s2_x", "s2_y", "phase_c"):
+        del raw["prior"][name]
+    raw["likelihood"]["phase_marginalization"] = True
+    result = check(tmp_path, raw)
+    assert result.exit_code == 0, result.output

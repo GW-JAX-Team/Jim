@@ -2,7 +2,8 @@ import copy
 import logging
 import zlib
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from importlib import resources
 from typing import Self
 
@@ -1726,6 +1727,67 @@ def get_CE(
     )
 
 
+@dataclass(frozen=True)
+class DetectorPreset:
+    """Detector factory, ordered file keys and the responses it supports.
+
+    A preset may expand to multiple interferometers. Only single-site
+    presets with a native response can use the fixed-geometry path.
+    """
+
+    factory: Callable[..., GroundBased2G | list[GroundBased3G]]
+    names: tuple[str, ...]
+    gwosc: bool = False
+    native: bool = False
+    extended_response: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.names:
+            raise ValueError("A detector preset must have at least one channel")
+
+    def build(
+        self,
+        *,
+        earth_rotation: bool = False,
+        finite_arm_length: bool = False,
+        fixed_geometry: bool = False,
+    ) -> GroundBased2G | list[GroundBased3G]:
+        """Construct this preset and check its channels against the data keys."""
+        if fixed_geometry and not self.native:
+            raise ValueError(f"Fixed geometry is unavailable for {self.names}")
+        if self.extended_response:
+            result = self.factory(
+                earth_rotation=earth_rotation, finite_arm_length=finite_arm_length
+            )
+        elif fixed_geometry:
+            result = self.factory(fixed_geometry=True)
+        else:
+            result = self.factory()
+        names = (
+            tuple(d.name for d in result)
+            if isinstance(result, list)
+            else (result.name,)
+        )
+        if names != self.names:
+            raise ValueError(f"Detector preset expected {self.names}, built {names}")
+        return result
+
+
+DETECTOR_PRESETS = {
+    "H1": DetectorPreset(get_H1, ("H1",), gwosc=True, native=True),
+    "L1": DetectorPreset(get_L1, ("L1",), gwosc=True, native=True),
+    "V1": DetectorPreset(get_V1, ("V1",), gwosc=True, native=True),
+    "ET": DetectorPreset(get_ET, ("ET1", "ET2", "ET3"), extended_response=True),
+    "ET_2L": DetectorPreset(get_ET_2L, ("ET_Sar", "ET_EMR"), extended_response=True),
+    "CE": DetectorPreset(get_CE, ("CE",), extended_response=True),
+}
+
+
+def native_detector_names() -> tuple[str, ...]:
+    """Return the single-site presets with native aligned responses."""
+    return tuple(name for name, spec in DETECTOR_PRESETS.items() if spec.native)
+
+
 def get_detector_preset(
     *, earth_rotation: bool = False, finite_arm_length: bool = False
 ) -> dict[str, GroundBased2G | list[GroundBased3G]]:
@@ -1745,16 +1807,8 @@ def get_detector_preset(
             ``"ET"`` (list of three) and ``"ET_2L"`` (list of two).
     """
     return {
-        "H1": get_H1(),
-        "L1": get_L1(),
-        "V1": get_V1(),
-        "ET": get_ET(
+        name: spec.build(
             earth_rotation=earth_rotation, finite_arm_length=finite_arm_length
-        ),
-        "ET_2L": get_ET_2L(
-            earth_rotation=earth_rotation, finite_arm_length=finite_arm_length
-        ),
-        "CE": get_CE(
-            earth_rotation=earth_rotation, finite_arm_length=finite_arm_length
-        ),
+        )
+        for name, spec in DETECTOR_PRESETS.items()
     }

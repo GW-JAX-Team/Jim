@@ -3,13 +3,15 @@ import subprocess
 import tomllib
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Annotated, Literal, Optional, get_args
+from typing import TYPE_CHECKING, Annotated, Literal, Optional, get_args
 
 import typer
 from pydantic import ValidationError
 
 from jimgw._logging import LOG_FORMAT
-from jimgw.cli._config import LightningSamplerType, PipelineConfig
+
+if TYPE_CHECKING:
+    from jimgw.cli._config import PipelineConfig
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +98,13 @@ def run(
             "--profile", help="Choose a template for --init (default: flowmc)."
         ),
     ] = None,
+    lightning_options: Annotated[
+        bool,
+        typer.Option(
+            "--lightning-options",
+            help="List Lightning backends, waveforms and detector presets.",
+        ),
+    ] = False,
     check: Annotated[
         bool,
         typer.Option(
@@ -113,6 +122,11 @@ def run(
     # jimgw logger is isolated (propagate=False), so set its level directly.
     logging.getLogger("jimgw").setLevel(level)
 
+    if lightning_options:
+        if config is not None or init is not None or profile is not None or check:
+            raise typer.BadParameter("Use --lightning-options on its own.")
+        _show_lightning_options()
+        return
     if profile is not None and init is None:
         raise typer.BadParameter("--profile requires --init.")
     if init is not None:
@@ -157,6 +171,12 @@ def run(
 
     logger.info("Loaded config from %s", config)
 
+    import jax
+
+    jax.config.update("jax_enable_x64", True)
+
+    from jimgw.cli._config import PipelineConfig
+
     if _uses_native_profile(raw):
         from jimgw.cli._aligned import AlignedConfig, run_aligned
 
@@ -200,7 +220,7 @@ def run(
         typer.echo(f"Config validation error:\n{exc}", err=True)
         raise typer.Exit(code=2) from exc
 
-    if check:
+    if check and cfg.sampler.type != "lightning":
         typer.echo(
             f"Valid configuration for {cfg.sampler.type}. No sampling performed."
         )
@@ -210,7 +230,7 @@ def run(
     _log_versions(cfg.sampler.type)
 
     out_dir = cfg.output.dir
-    if out_dir.exists() and not cfg.output.overwrite:
+    if not check and out_dir.exists() and not cfg.output.overwrite:
         typer.echo(
             f"Error: output directory already exists: {out_dir}. "
             "Set output.overwrite = true to allow overwriting.",
@@ -218,11 +238,7 @@ def run(
         )
         raise typer.Exit(code=2)
 
-    import jax
-
-    jax.config.update("jax_enable_x64", True)
-
-    from jimgw.cli._data import build_data
+    from jimgw.cli._data import build_detectors, load_data
     from jimgw.cli._jim import build_jim
     from jimgw.cli._likelihood import build_likelihood
     from jimgw.cli._output import write_outputs
@@ -234,17 +250,6 @@ def run(
         get_default_sample_transforms,
     )
 
-    # Stage 2: waveform
-    waveform = build_waveform(cfg.waveform)
-
-    # Stage 3: data — injection runs receive the already-built waveform
-    ifos = build_data(
-        cfg.data,
-        f_min=cfg.likelihood.f_min,
-        f_max=cfg.likelihood.f_max,
-        waveform=waveform,
-    )
-
     # NS AW requires all sampling-space parameters in [0, 1].
     # Must run before build_prior so the built prior already reflects the substitution.
     if cfg.sampler.type == "blackjax-ns-aw":
@@ -252,37 +257,62 @@ def run(
         if modified_prior is not None:
             cfg.prior = modified_prior
 
-    # Stage 4: prior
-    prior = build_prior(cfg.prior)
+    try:
+        waveform = build_waveform(cfg.waveform)
+        ifos = build_detectors(cfg.data)
+        prior = build_prior(cfg.prior)
 
-    # Stage 5: transforms and periodic parameters
-    # NS AW and Lightning sample a unit cube.
-    space: Literal["default", "unit_cube", "unbounded"] = "default"
-    if cfg.sampler.type in ("blackjax-ns-aw", "lightning"):
-        space = "unit_cube"
-    elif cfg.sampler.type == "blackjax-smc":
-        space = "unbounded"
-    sample_transforms = get_default_sample_transforms(
-        prior,
-        ifos,
-        detector_frame_time=cfg.sampling.detector_frame_time,
-        detector_frame_sky=cfg.sampling.detector_frame_sky,
-        space=space,
-    )
-    likelihood_transforms = get_default_likelihood_transforms(
-        prior,
-        ifos,
-        waveform,
-        phase_marginalization=cfg.likelihood.phase_marginalization,
-    )
-    periodic = get_default_periodic(prior, sample_transforms)
+        # NS AW and Lightning sample a unit cube.
+        space: Literal["default", "unit_cube", "unbounded"] = "default"
+        if cfg.sampler.type in ("blackjax-ns-aw", "lightning"):
+            space = "unit_cube"
+        elif cfg.sampler.type == "blackjax-smc":
+            space = "unbounded"
+        sample_transforms = get_default_sample_transforms(
+            prior,
+            ifos,
+            detector_frame_time=cfg.sampling.detector_frame_time,
+            detector_frame_sky=cfg.sampling.detector_frame_sky,
+            space=space,
+        )
+        likelihood_transforms = get_default_likelihood_transforms(
+            prior,
+            ifos,
+            waveform,
+            phase_marginalization=cfg.likelihood.phase_marginalization,
+        )
+        periodic = get_default_periodic(prior, sample_transforms)
+        if cfg.sampler.type == "lightning":
+            from jimgw.core.jim import validate_waveform_inputs
+
+            validate_waveform_inputs(
+                waveform,
+                prior.parameter_names,
+                likelihood_transforms,
+                fixed_names=set(cfg.likelihood.fixed_parameters),
+                marginalized_names=cfg.likelihood.marginalized_names,
+            )
+    except (ValueError, KeyError, NotImplementedError) as exc:
+        typer.echo(
+            f"Invalid configuration for {cfg.waveform.approximant}: {exc}", err=True
+        )
+        raise typer.Exit(code=2) from exc
+
+    if check:
+        names = ", ".join(ifo.name for ifo in ifos)
+        typer.echo(
+            f"Valid configuration for lightning with {cfg.waveform.approximant} on {names} (jax). No sampling performed."
+        )
+        return
+
+    load_data(ifos, cfg.data, cfg.likelihood.f_min, cfg.likelihood.f_max, waveform)
     logger.info("sample transforms: %s", [type(t).__name__ for t in sample_transforms])
     logger.info(
         "likelihood transforms: %s", [type(t).__name__ for t in likelihood_transforms]
     )
     logger.info("periodic parameters: %s", periodic)
 
-    # Stage 6: likelihood
+    # Build the likelihood after populating the detectors.
     likelihood = build_likelihood(
         cfg.likelihood,
         ifos,
@@ -292,7 +322,6 @@ def run(
         data_cfg=cfg.data,
     )
 
-    # Stage 7: build Jim + run sampler
     jim = build_jim(
         likelihood,
         prior,
@@ -318,14 +347,55 @@ def run(
         raise typer.Exit(code=2) from exc
 
 
+def _show_lightning_options() -> None:
+    import jax
+
+    jax.config.update("jax_enable_x64", True)
+
+    from jimgw.cli._aligned import NativeApproximant, native_network_options
+    from jimgw.cli._config import waveform_names
+    from jimgw.core.single_event.detector import DETECTOR_PRESETS, native_detector_names
+
+    typer.echo("Lightning backend = 'jax' (standard likelihood)")
+    typer.echo("Waveforms: " + ", ".join(waveform_names()))
+    typer.echo("Detector presets for file and injection data:")
+    for key, preset in DETECTOR_PRESETS.items():
+        typer.echo(f"  {key} -> {', '.join(preset.names)}")
+    typer.echo(
+        "GWOSC: "
+        + ", ".join(k for k, preset in DETECTOR_PRESETS.items() if preset.gwosc)
+    )
+    typer.echo("Native Lightning: " + native_network_options())
+    typer.echo("Waveforms: " + ", ".join(get_args(NativeApproximant)))
+    typer.echo("Detectors: " + ", ".join(native_detector_names()))
+
+
 def _uses_native_profile(raw: dict) -> bool:
+    from jimgw.cli._config import LightningSamplerType
+
     sampler = raw.get("sampler")
     if not isinstance(sampler, dict) or sampler.get("type") not in get_args(
         LightningSamplerType
     ):
         return False
     name = sampler["type"]
-    native = name == "aligned" or sampler.get("backend", "jax") != "jax"
+    from jimgw.cli._aligned import NATIVE_NETWORK_SIZES
+
+    backends = tuple(NATIVE_NETWORK_SIZES)
+    backend = sampler.get("backend", "jax")
+    if backend not in ("jax", *backends):
+        typer.echo(
+            f"Unknown {name} backend {backend!r}. Choose jax, {', '.join(backends)}.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if name == "aligned" and sampler.get("backend") == "jax":
+        typer.echo(
+            'The native alias "aligned" requires cpu or cuda. For standard JAX use type = "lightning".',
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    native = name == "aligned" or backend in backends
     standard = "likelihood" in raw
     if native == standard:
         typer.echo(
@@ -352,7 +422,7 @@ def _log_versions(sampler_type: str) -> None:
         logger.info(" | ".join(parts))
 
 
-def _log_config_summary(cfg: PipelineConfig) -> None:
+def _log_config_summary(cfg: "PipelineConfig") -> None:
     logger.info("seed: %d", cfg.seed)
     logger.info(
         "data: type=%s, detectors=%s",

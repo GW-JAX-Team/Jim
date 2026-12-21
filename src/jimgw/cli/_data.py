@@ -10,7 +10,7 @@ from jimgw.cli._config import (
     InjectionDataConfig,
 )
 from jimgw.core.single_event.data import Data, PowerSpectrum
-from jimgw.core.single_event.detector import GroundBased2G, get_detector_preset
+from jimgw.core.single_event.detector import DETECTOR_PRESETS, GroundBased2G
 from jimgw.core.single_event.helpers import to_likelihood_space
 
 logger = logging.getLogger(__name__)
@@ -26,16 +26,31 @@ def build_data(
 
     For injection runs, *waveform* is required and is used to inject the signal.
     """
-    preset = get_detector_preset(
-        earth_rotation=data_cfg.earth_rotation,
-        finite_arm_length=data_cfg.finite_arm_length,
-    )
+    ifos = build_detectors(data_cfg)
+    load_data(ifos, data_cfg, f_min, f_max, waveform)
+    return ifos
 
+
+def build_detectors(data_cfg: DataConfig) -> list[GroundBased2G]:
+    """Build only the requested detectors, preserving preset and channel order."""
     ifos: list[GroundBased2G] = []
     for name in data_cfg.detectors:
-        val = preset[name]
-        ifos.extend(val if isinstance(val, list) else [val])
+        result = DETECTOR_PRESETS[name].build(
+            earth_rotation=data_cfg.earth_rotation,
+            finite_arm_length=data_cfg.finite_arm_length,
+        )
+        ifos.extend(result if isinstance(result, list) else [result])
+    return ifos
 
+
+def load_data(
+    ifos: list[GroundBased2G],
+    data_cfg: DataConfig,
+    f_min: float,
+    f_max: float,
+    waveform=None,
+) -> None:
+    """Populate the selected detectors after the analysis inputs are validated."""
     if isinstance(data_cfg, GWOSCDataConfig):
         _load_gwosc(ifos, data_cfg)
     elif isinstance(data_cfg, InjectionDataConfig):
@@ -53,8 +68,6 @@ def build_data(
             ifo.data.sampling_frequency,
             ifo.psd.values.shape,
         )
-
-    return ifos
 
 
 def _load_gwosc(ifos: list[GroundBased2G], cfg: GWOSCDataConfig) -> None:

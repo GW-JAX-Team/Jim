@@ -1,8 +1,7 @@
 """Pydantic config models for the jim-run CLI pipeline.
 
-All models are JAX-free so that ``jim-run --help`` starts in milliseconds.
-Heavy imports (JAX, equinox, ripplegw) are deferred to the builder functions
-called only after config validation.
+The CLI imports these models only when validating an analysis. Help and
+template generation do not need waveform or detector libraries.
 
 Design intent: users specify *what* (prior bounds, waveform, sampler settings).
 The CLI figures out *how* (transforms, parameter conversions, consistency checks).
@@ -27,10 +26,8 @@ from jimgw.cli._utils import (
     DETECTOR_SKY_PARAMS,
     EQUATORIAL_SKY_PARAMS,
     J_FRAME_SPIN_PARAMS,
-    PRESET_DETECTOR_NAMES,
 )
-
-# SamplerConfig is safe to import here — samplers/config.py only uses numpy.
+from jimgw.core.single_event.detector import DETECTOR_PRESETS
 from jimgw.samplers.config import SamplerConfig
 
 logger = logging.getLogger(__name__)
@@ -59,27 +56,37 @@ class _DataBase(BaseModel):
     def _check_detectors(cls, v: list[str]) -> list[str]:
         if not v:
             raise ValueError("data.detectors must be a non-empty list")
-        unknown = [d for d in v if d not in PRESET_DETECTOR_NAMES]
+        unknown = [d for d in v if d not in DETECTOR_PRESETS]
         if unknown:
             raise ValueError(
                 f"Unknown detector name(s): {unknown}. "
-                f"Supported: {sorted(PRESET_DETECTOR_NAMES)}"
+                f"Supported: {sorted(DETECTOR_PRESETS)}"
             )
         if len(v) != len(set(v)):
             duplicates = [d for d in set(v) if v.count(d) > 1]
             raise ValueError(f"Duplicate detector name(s): {duplicates}")
         return v
 
+    @property
+    def channel_names(self) -> list[str]:
+        """Expand the selected presets in the order used to load data."""
+        return [name for d in self.detectors for name in DETECTOR_PRESETS[d].names]
+
     @model_validator(mode="after")
-    def _check_response_options(self) -> "_DataBase":
-        # Only ET, ET_2L and CE have these responses; elsewhere the keys do nothing.
-        if (self.earth_rotation or self.finite_arm_length) and not (
-            set(self.detectors) & {"ET", "ET_2L", "CE"}
-        ):
-            raise ValueError(
-                "earth_rotation and finite_arm_length apply only to ET, ET_2L and "
-                f"CE, none of which is in data.detectors {self.detectors}."
-            )
+    def _check_network(self) -> "_DataBase":
+        names = self.channel_names
+        if len(names) != len(set(names)):
+            duplicates = sorted({n for n in names if names.count(n) > 1})
+            raise ValueError(f"Duplicate detector channel(s): {duplicates}")
+        if self.earth_rotation or self.finite_arm_length:
+            eligible = [
+                k for k, spec in DETECTOR_PRESETS.items() if spec.extended_response
+            ]
+            if not set(eligible).intersection(self.detectors):
+                raise ValueError(
+                    "earth_rotation and finite_arm_length require at least one of "
+                    f"{eligible} in data.detectors, got {self.detectors}."
+                )
         return self
 
 
@@ -97,11 +104,12 @@ class GWOSCDataConfig(_DataBase):
 
     @model_validator(mode="after")
     def _check_trigger_inside_segment(self) -> "GWOSCDataConfig":
-        unavailable = sorted(set(self.detectors) - {"H1", "L1", "V1"})
+        available = [name for name, preset in DETECTOR_PRESETS.items() if preset.gwosc]
+        unavailable = sorted(set(self.detectors).difference(available))
         if unavailable:
             raise ValueError(
                 f"GWOSC strain is not available for detector(s) {unavailable}; "
-                "choose H1, L1 or V1, or use injection/file data."
+                f"choose from {available} or use injection/file data."
             )
         if self.post_trigger_duration > self.duration:
             raise ValueError("post_trigger_duration must not exceed duration")
@@ -134,7 +142,7 @@ class _PSDSourceBase(_DataBase):
             raise ValueError(
                 "psd_files and asd_files are mutually exclusive; set at most one."
             )
-        names = [name for d in self.detectors for name in PRESET_DETECTOR_NAMES[d]]
+        names = self.channel_names
         for field, table in (
             ("psd_files", self.psd_files),
             ("asd_files", self.asd_files),
@@ -208,11 +216,7 @@ class FileDataConfig(_PSDSourceBase):
 
     @model_validator(mode="after")
     def _check_strain_and_psd_files(self) -> "FileDataConfig":
-        strain_detectors = {
-            name
-            for detector in self.detectors
-            for name in PRESET_DETECTOR_NAMES[detector]
-        }
+        strain_detectors = set(self.channel_names)
         missing_strain = sorted(strain_detectors - set(self.strain_files))
         if missing_strain:
             raise ValueError(f"strain_files missing for: {missing_strain}")
@@ -238,27 +242,29 @@ DataConfig = Annotated[
 # Waveform section
 # ----------------------------------------------------------------------
 
-Approximant = Literal[
-    "TaylorF2",
-    "IMRPhenomD",
-    "IMRPhenomD_NRTidalv2",
-    "IMRPhenomHM",
-    "IMRPhenomNSBH",
-    "IMRPhenomPv2",
-    "IMRPhenomPv2_NRTidalv2",
-    "IMRPhenomXAS",
-    "IMRPhenomXAS_NRTidalv3",
-    "IMRPhenomXHM",
-    "IMRPhenomXP",
-    "IMRPhenomXP_NRTidalv3",
-    "IMRPhenomXPHM",
-]
+
+def waveform_names() -> list[str]:
+    """Discover registered frequency-domain compact binary waveforms."""
+    import ripplegw
+
+    return ripplegw.list_waveforms(source_type="cbc", domain="FD")
 
 
 class WaveformConfig(BaseModel):
     model_config = {"extra": "forbid", "allow_inf_nan": False}
-    approximant: Approximant
+    approximant: str
     f_ref: float = Field(default=20.0, gt=0.0)
+
+    @field_validator("approximant")
+    @classmethod
+    def _supported_waveform(cls, name: str) -> str:
+        supported = waveform_names()
+        if name not in supported:
+            raise ValueError(
+                f"Unsupported frequency-domain compact binary waveform {name!r}. "
+                f"Available models: {', '.join(supported)}"
+            )
+        return name
 
 
 # ----------------------------------------------------------------------
@@ -573,16 +579,25 @@ class LikelihoodConfig(BaseModel):
     # Validation
     # ------------------------------------------------------------------
 
+    @property
+    def marginalized_names(self) -> set[str]:
+        """Names that the likelihood integrates out."""
+        return {
+            name
+            for name, enabled in (
+                ("phase_c", self.phase_marginalization),
+                ("t_c", self.time_marginalization is not None),
+                ("d_L", self.distance_marginalization is not None),
+            )
+            if enabled
+        }
+
     @model_validator(mode="after")
     def _validate_marginalization_conflicts(self) -> "LikelihoodConfig":
         if not self.f_min < self.f_max:
             raise ValueError("f_min must be below f_max")
-        for name, enabled in (
-            ("phase_c", self.phase_marginalization),
-            ("t_c", self.time_marginalization is not None),
-            ("d_L", self.distance_marginalization is not None),
-        ):
-            if enabled and name in self.fixed_parameters:
+        for name in sorted(self.marginalized_names):
+            if name in self.fixed_parameters:
                 raise ValueError(
                     f"Cannot have {name} fixed while marginalizing over it"
                 )
@@ -780,7 +795,7 @@ class PipelineConfig(BaseModel):
         has_sky_params = bool(
             prior_keys & (EQUATORIAL_SKY_PARAMS | DETECTOR_SKY_PARAMS)
         )
-        n_detectors = sum(len(PRESET_DETECTOR_NAMES[d]) for d in self.data.detectors)
+        n_detectors = len(self.data.channel_names)
         if has_sky_params and self.sampling.detector_frame_sky and n_detectors < 2:
             raise ValueError(
                 "Sky position sampling in detector frame requires at least 2 detectors; "

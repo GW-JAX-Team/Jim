@@ -324,12 +324,22 @@ def calibration_curve(f, cal):
 
 def network(names, *, fixed_geometry=False):
     """Build the interferometers in the order of the supplied data."""
-    from jimgw.core.single_event.detector import get_H1, get_L1, get_V1
+    from jimgw.core.single_event.detector import DETECTOR_PRESETS, native_detector_names
 
-    factories = {"H1": get_H1, "L1": get_L1, "V1": get_V1}
-    if not names or len(set(names)) != len(names) or not set(names) <= factories.keys():
-        raise ValueError("Invalid detector network")
-    return [factories[k](fixed_geometry=fixed_geometry) for k in names]
+    allowed = native_detector_names()
+    if not names or len(set(names)) != len(names) or not set(names).issubset(allowed):
+        raise ValueError(
+            f"Invalid detector network {names}. Supported native sites: {allowed}"
+        )
+    sites = []
+    for name in names:
+        site = DETECTOR_PRESETS[name].build(fixed_geometry=fixed_geometry)
+        if isinstance(site, list) or site.name != name:
+            raise ValueError(
+                f"Native site {name!r} must resolve to one matching detector"
+            )
+        sites.append(site)
+    return sites
 
 
 def from_band(

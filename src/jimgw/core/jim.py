@@ -32,6 +32,86 @@ _NAN_FAIL_THRESHOLD = 5
 _DOWNSAMPLE_KEY: Key[Array, ""] = jax.random.key(42)
 
 
+def validate_waveform_inputs(
+    waveform: Waveform,
+    prior_names: Sequence[str],
+    likelihood_transforms: Sequence[NtoMTransform],
+    *,
+    fixed_names: set[str],
+    marginalized_names: set[str],
+    sampling_names: Sequence[str] = (),
+) -> None:
+    """Check that the transformed parameters match the selected waveform and response.
+
+    This check needs parameter names only and can run before loading strain.
+    """
+    current_likelihood_names = prior_names
+    for transform in likelihood_transforms:
+        consumed = set(transform.name_mapping[0])
+        produced = set(transform.name_mapping[1])
+        overwritten = (produced & set(current_likelihood_names)) - consumed
+        if overwritten:
+            raise ValueError(
+                f"Likelihood transform {transform!r} produces parameter(s) "
+                f"{sorted(overwritten)} that already exist in the parameter "
+                "space but are not consumed by this transform. Remove the "
+                "prior on these parameters or remove the conflicting transform."
+            )
+        current_likelihood_names = transform.propagate_name(current_likelihood_names)
+
+    invalid_marginalized_names = sorted(
+        marginalized_names
+        & (set(prior_names) | set(sampling_names) | set(current_likelihood_names))
+    )
+    if invalid_marginalized_names:
+        raise ValueError(
+            f"Marginalized parameter(s) {invalid_marginalized_names} "
+            "must not appear in the prior, sampling, or likelihood "
+            "parameter spaces."
+        )
+
+    if fixed_names:
+        overlap = set(current_likelihood_names) & fixed_names
+        if overlap:
+            raise ValueError(
+                f"Prior defines parameter(s) {sorted(overlap)} that are "
+                "also in fixed_parameters. Either remove them from the prior "
+                "or from fixed_parameters."
+            )
+
+    # Waveforms that publish a `parameter_names` attribute can be
+    # cross-checked against the prior.
+    wf_param_names = getattr(waveform, "parameter_names", None)
+    if isinstance(waveform, Waveform) and wf_param_names is not None:
+        consumed = set(wf_param_names)
+        consumed |= {"ra", "dec", "psi", "t_c"}
+        consumed -= marginalized_names
+
+        provided = set(current_likelihood_names) | fixed_names
+
+        # Trace the consumed names back through the likelihood transforms.
+        needed = consumed - fixed_names
+        for transform in reversed(likelihood_transforms):
+            inputs, outputs = transform.name_mapping
+            if needed & set(outputs):
+                needed = (needed - set(outputs)) | set(inputs)
+                needed |= set(getattr(transform, "conditional_names", ()))
+        unused = sorted((set(prior_names) - needed) | (fixed_names - consumed))
+        if unused:
+            raise ValueError(
+                f"Parameter(s) {unused} in the prior or fixed_parameters are "
+                f"not consumed by the likelihood, which uses {sorted(consumed)}. "
+                "Remove them or add appropriate likelihood_transforms."
+            )
+        missing = consumed - provided
+        if missing:
+            raise ValueError(
+                f"Likelihood requires parameter(s) {sorted(missing)} that are "
+                "not provided by the prior or fixed_parameters. Add them to "
+                "the prior or to fixed_parameters."
+            )
+
+
 class Jim:
     """Master class for gravitational-wave parameter estimation.
 
@@ -241,82 +321,14 @@ class Jim:
                     parameter_names=self.sampling_parameter_names,
                 )
 
-            current_likelihood_names = self.prior_parameter_names
-            for transform in likelihood_transforms:
-                consumed = set(transform.name_mapping[0])
-                produced = set(transform.name_mapping[1])
-                overwritten = (produced & set(current_likelihood_names)) - consumed
-                if overwritten:
-                    raise ValueError(
-                        f"Likelihood transform {transform!r} produces parameter(s) "
-                        f"{sorted(overwritten)} that already exist in the parameter "
-                        "space but are not consumed by this transform. Remove the "
-                        "prior on these parameters or remove the conflicting transform."
-                    )
-                current_likelihood_names = transform.propagate_name(
-                    current_likelihood_names
-                )
-
-            invalid_marginalized_names = sorted(
-                marginalized_names
-                & (
-                    set(self.prior_parameter_names)
-                    | set(self.sampling_parameter_names)
-                    | set(self.likelihood_parameter_names)
-                )
+            validate_waveform_inputs(
+                likelihood.waveform,
+                self.prior_parameter_names,
+                likelihood_transforms,
+                fixed_names=set(likelihood.fixed_parameters or {}),
+                marginalized_names=marginalized_names,
+                sampling_names=self.sampling_parameter_names,
             )
-            if invalid_marginalized_names:
-                raise ValueError(
-                    f"Marginalized parameter(s) {invalid_marginalized_names} "
-                    "must not appear in the prior, sampling, or likelihood "
-                    "parameter spaces."
-                )
-
-            if likelihood.fixed_parameters:
-                overlap = set(self.likelihood_parameter_names) & set(
-                    likelihood.fixed_parameters.keys()
-                )
-                if overlap:
-                    raise ValueError(
-                        f"Prior defines parameter(s) {sorted(overlap)} that are "
-                        "also in fixed_parameters. Either remove them from the prior "
-                        "or from fixed_parameters."
-                    )
-
-            # Waveforms that publish a `parameter_names` attribute can be
-            # cross-checked against the prior.
-            wf_param_names = getattr(likelihood.waveform, "parameter_names", None)
-            if isinstance(likelihood.waveform, Waveform) and wf_param_names is not None:
-                consumed: set[str] = set(wf_param_names)
-                consumed |= {"ra", "dec", "psi", "t_c"}
-                consumed -= marginalized_names
-
-                fixed = set(likelihood.fixed_parameters or {})
-                provided = set(self.likelihood_parameter_names) | fixed
-
-                # Trace the consumed names back through the likelihood transforms.
-                needed = consumed - fixed
-                for transform in reversed(likelihood_transforms):
-                    inputs, outputs = transform.name_mapping
-                    if needed & set(outputs):
-                        needed = (needed - set(outputs)) | set(inputs)
-                        needed |= set(getattr(transform, "conditional_names", ()))
-                unused = sorted(
-                    (set(self.prior_parameter_names) - needed) | (fixed - consumed)
-                )
-                if unused:
-                    raise ValueError(
-                        f"Parameter(s) {unused} in the prior or fixed_parameters are "
-                        f"not consumed by the likelihood, which uses {sorted(consumed)}. "
-                        "Remove them or add appropriate likelihood_transforms."
-                    )
-                missing = consumed - provided
-                if missing:
-                    raise ValueError(
-                        f"Likelihood requires parameter(s) {sorted(missing)} that are "
-                        "not provided by the prior or fixed_parameters. Add them to "
-                        "the prior or to fixed_parameters."
-                    )
 
     def _setup_problem(
         self,

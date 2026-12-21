@@ -15,6 +15,7 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, model_validator
 
 from jimgw.cli._config import GWOSCDataConfig, LightningSamplerType
+from jimgw.core.single_event.detector import native_detector_names
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ class _Section(BaseModel):
 class _Band(_Section):
     type: Literal["conditioned"]
     path: Path
-    detectors: list[Literal["H1", "L1", "V1"]]
+    detectors: list[str]
     trigger_time: float = Field(gt=0, strict=True)
     start_time: float = Field(gt=0, strict=True)
 
@@ -37,8 +38,24 @@ class _OpenData(GWOSCDataConfig):
     calibration: Literal["identity"]
 
 
+NativeApproximant = Literal["IMRPhenomD", "IMRPhenomD_NRTidalv2"]
+NativeBackend = Literal["cpu", "cuda"]
+NATIVE_NETWORK_SIZES: dict[NativeBackend, tuple[int, ...]] = {
+    "cpu": (2,),
+    "cuda": (2, 3),
+}
+
+
+def native_network_options() -> str:
+    """Describe the network sizes accepted by each compiled backend."""
+    return ", ".join(
+        f"{backend} ({' or '.join(map(str, sizes))} detectors)"
+        for backend, sizes in NATIVE_NETWORK_SIZES.items()
+    )
+
+
 class _Waveform(_Section):
-    approximant: Literal["IMRPhenomD", "IMRPhenomD_NRTidalv2"]
+    approximant: NativeApproximant
     f_ref: float = Field(gt=0, strict=True)
 
 
@@ -72,7 +89,7 @@ class _Stage(_Section):
 
 class _Sampler(_Section):
     type: LightningSamplerType
-    backend: Literal["cpu", "cuda"]
+    backend: NativeBackend
     pilot: _Stage
     final: _Stage
     dlogz: float = Field(default=0.1, gt=0, strict=True)
@@ -97,15 +114,22 @@ class AlignedConfig(_Section):
     @model_validator(mode="after")
     def _consistent(self):
         names = self.data.detectors
-        if len(names) not in (2, 3) or len(set(names)) != len(names):
-            raise ValueError("data.detectors must contain two or three distinct sites")
+        allowed = native_detector_names()
+        unsupported = [d for d in names if d not in allowed]
+        if unsupported:
+            raise ValueError(
+                f"Unsupported native detector(s) {unsupported}. Supported sites: {allowed}"
+            )
+        if len(set(names)) != len(names):
+            raise ValueError("data.detectors must contain distinct sites")
+        if len(names) not in NATIVE_NETWORK_SIZES[self.sampler.backend]:
+            raise ValueError(
+                f"Invalid number of detectors for {self.sampler.backend}: {len(names)}. "
+                f"Supported networks: {native_network_options()}."
+            )
         if self.sampler.pilot.live < 8:
             raise ValueError(
                 "The pilot needs at least eight live points for dense refits"
-            )
-        if self.sampler.backend == "cpu" and len(names) != 2:
-            raise ValueError(
-                "The fast CPU sampler supports two detectors. Use backend = 'cuda' for three."
             )
         p = self.prior
         for key, bounds in (("M_c", p.M_c), ("d_L", p.d_L), ("t_c", p.t_c)):

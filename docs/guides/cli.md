@@ -14,6 +14,7 @@ jim-run [CONFIG] [OPTIONS]
 | `CONFIG` | Path to the TOML config file |
 | `--init PATH` | Write a GW150914-style template config to `PATH` and exit |
 | `--profile NAME` | Select a template with `--init` |
+| `--lightning-options` | List the installed waveform and detector choices for each Lightning backend and exit |
 | `--check` | Validate settings and aligned local files without sampling |
 | `--verbose`, `-v` | Enable DEBUG-level logging |
 | `--help` | Show usage and exit |
@@ -22,6 +23,7 @@ jim-run [CONFIG] [OPTIONS]
 
 ## Choose a Lightning backend
 
+Run `jim-run --lightning-options` to see the choices available in your installation.
 Start with a profile that matches the likelihood you want to sample.
 All four profiles select `type = "lightning"`.
 
@@ -40,11 +42,41 @@ jim-run precessing.toml --check
 jim-run precessing.toml
 ```
 
-The check validates the configuration offline.
+The offline check builds the selected waveform, detector network, prior and parameter transforms.
+It reports the waveform and ordered detector channels and checks for missing or unused parameters.
+It cannot establish data coverage, device availability or convergence.
 The last command downloads H1 and L1 data for GW150914 and runs a single nested sampling stage with the standard Jim likelihood.
 The example samples all six Cartesian spin components independently and uniformly between -0.5 and 0.5.
 These illustrative priors keep both spin magnitudes below one and favour some orientations over others.
 Choose priors and check convergence for your analysis before interpreting the samples.
+
+### Choose the waveform and network independently
+
+The profile supplies a starting file. You can edit the following fields in its existing sections, keeping the remaining settings.
+This example puts Livingston first. If you enable detector-frame time transforms, the first detector sets the time reference.
+
+```toml
+[data]
+detectors = ["L1", "H1"]
+
+[waveform]
+approximant = "IMRPhenomPv2"
+
+[sampler]
+type = "lightning"
+backend = "jax"
+```
+
+Changing the waveform may also require changing the prior, fixed parameters and marginalizations.
+For example, IMRPhenomPv2 needs the in-plane spin components in addition to the aligned components.
+Run `jim-run precessing.toml --check` again after editing.
+If the backend cannot use your choices, Jim exits with an error before sampling.
+
+The standard JAX backend uses the frequency-domain compact binary models registered by the installed version of ripple.
+The native CPU and CUDA kernels currently accept IMRPhenomD and IMRPhenomD_NRTidalv2 on distinct sites drawn from H1, L1 and V1.
+Choose two sites for CPU and two or three for CUDA.
+
+### Switch an existing standard configuration to Lightning
 
 To adapt a standard Jim file, keep `[data]`, `[likelihood]`, `[waveform]`, `[prior]` and `[output]`.
 Replace the entire `[sampler]` table, removing options from the old sampler.
@@ -209,10 +241,14 @@ Keep the weights when plotting or computing posterior statistics.
 
 Selects where strain and PSD data come from.
 The `type` field is required and determines which other fields are valid.
+Set `detectors` to a nonempty list of preset names in the order you want.
+File and injection data support multi-channel presets. For example, `["CE", "ET"]` expands to `CE`, `ET1`, `ET2` and `ET3` in that order.
+Use the expanded names for file keys. Each channel must occur only once.
 
 ### `type = "gwosc"` — fetch from GWOSC
 
-Fetches public LIGO/Virgo/KAGRA strain and PSD from the Gravitational-Wave Open Science Center.
+Fetches public strain from the Gravitational-Wave Open Science Center and estimates the PSD.
+Choose sites from the GWOSC list in `jim-run --lightning-options` that have data for your time interval.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -350,6 +386,9 @@ L1 = "O3-L1_asd.txt"
 ---
 
 ## `[waveform]`
+
+Copy the exact model name from `jim-run --lightning-options` for the backend you chose.
+Jim passes `f_ref` to the waveform constructor.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |

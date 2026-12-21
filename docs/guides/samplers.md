@@ -27,7 +27,8 @@ samples = jim.get_samples()  # dict[str, np.ndarray] keyed by parameter name
 Use `LightningConfig` in `Jim` to sample a scalar JAX log likelihood.
 Jim maps the physical prior to a uniform unit cube, supplies the initial live points and transforms the posterior back to physical parameters.
 Enable double precision and use `get_default_sample_transforms(..., space="unit_cube")` for supported priors.
-The CLI has a [precessing example](cli.md#choose-a-lightning-backend).
+In the CLI, set `type = "lightning"` and select the waveform and detectors in their own sections.
+Run `jim-run --lightning-options` to list the choices or start with the [precessing example](cli.md#choose-a-lightning-backend).
 
 You can also use Lightning without a waveform or detector model.
 For example, the density `2x` on the unit interval has log evidence zero and posterior mean 2/3.

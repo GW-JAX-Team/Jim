@@ -54,6 +54,7 @@ After cloning the repository, run `uv sync` to create a virtual environment with
 
 Lightning uses differential-evolution walks for nested sampling.
 With `backend = "jax"`, it samples the standard Jim likelihood, including precessing waveforms such as IMRPhenomPv2.
+Run `jim-run --lightning-options` to see which waveforms and detector presets your installation supports for each backend.
 Try `jim-run --init precessing.toml --profile lightning-precessing` and follow the [Lightning guide](docs/guides/cli.md#choose-a-lightning-backend).
 
 For IMRPhenomD and IMRPhenomD_NRTidalv2, Lightning also offers a staged native pipeline with pilot runs and dense reweighting.

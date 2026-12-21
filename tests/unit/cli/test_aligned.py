@@ -62,7 +62,10 @@ def test_reject_cpu_three_sites(tmp_path):
     path.write_text(tomli_w.dumps(raw))
     result = CliRunner().invoke(app, [str(path), "--check"])
     assert result.exit_code == 2
-    assert "two detectors" in result.output
+    assert (
+        "cpu (2 detectors)" in result.output
+        and "cuda (2 or 3 detectors)" in result.output
+    )
 
 
 @pytest.mark.parametrize("sampler", ["lightning", "aligned"])

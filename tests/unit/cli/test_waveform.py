@@ -1,35 +1,43 @@
-"""Tests for CLI waveform construction.
+"""Waveform discovery and construction from the installed ripple registry."""
 
-The waveforms themselves are covered in ``tests/unit/core/single_event/test_waveform.py``
-(and in ripple).  What is CLI-specific is that ``build_waveform`` keeps ``_REGISTRY``
-and the ``Approximant`` config Literal in sync by hand and forwards ``f_ref`` from the
-config -- that is all this checks.
-"""
-
-from typing import get_args
+from typing import ClassVar
 
 import pytest
+import ripplegw
 from pydantic import ValidationError
 
-from jimgw.cli._config import Approximant, WaveformConfig
-from jimgw.cli._waveform import _REGISTRY, build_waveform
+from jimgw.cli._config import WaveformConfig
+from jimgw.cli._waveform import build_waveform
 
 
-@pytest.mark.parametrize("approximant", get_args(Approximant))
+@pytest.mark.parametrize(
+    "approximant", ripplegw.list_waveforms(domain="FD", source_type="cbc")
+)
 def test_build_waveform_resolves_every_approximant(approximant):
-    """Every ``Approximant`` value builds, and ``f_ref`` is forwarded from the config."""
     waveform = build_waveform(WaveformConfig(approximant=approximant, f_ref=17.0))
-
-    assert callable(waveform)
+    assert isinstance(waveform, ripplegw.WAVEFORM_REGISTRY[approximant])
     assert waveform.f_ref == 17.0
 
 
-def test_the_config_and_the_builder_offer_the_same_approximants():
-    """A model added to one list but not the other is caught here."""
-    assert set(get_args(Approximant)) == set(_REGISTRY)
-
-
-def test_a_time_domain_burst_is_not_an_approximant():
-    """The likelihoods are frequency-domain, so the config must not offer SineGaussian."""
+@pytest.mark.parametrize("name", ["SineGaussian", "BinaryPulsarSignal", "NonExistent"])
+def test_unsupported_approximant(name):
     with pytest.raises(ValidationError, match="approximant"):
-        WaveformConfig(approximant="SineGaussian")
+        WaveformConfig(approximant=name)
+
+
+def test_missing_frequency_domain_model(monkeypatch):
+    monkeypatch.delitem(ripplegw.WAVEFORM_REGISTRY, "IMRPhenomPv2")
+    with pytest.raises(ValidationError, match="IMRPhenomPv2"):
+        WaveformConfig(approximant="IMRPhenomPv2")
+
+
+def test_registration_with_inconsistent_domain(monkeypatch):
+    class IncompatibleModel:
+        waveform_metadata: ClassVar = {"domain": "FD", "source_type": "cbc"}
+
+        def __init__(self, *, f_ref):
+            self.f_ref = f_ref
+
+    monkeypatch.setitem(ripplegw.WAVEFORM_REGISTRY, "Incompatible", IncompatibleModel)
+    with pytest.raises(ValueError, match="Incompatible.*frequency-domain"):
+        build_waveform(WaveformConfig(approximant="Incompatible"))

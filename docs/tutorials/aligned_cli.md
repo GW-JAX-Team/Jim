@@ -115,18 +115,20 @@ The weights already include the multiplicities in `count`, so use the weights di
 
 ### Read the timing breakdown
 
-Each invocation builds the native library and then runs the analysis.
+Check the top-level `native_cache` field in `summary.json` before comparing runs.
+A `miss` includes a new native build, while a `hit` reuses a [cached library](../guides/cli.md#reuse-the-native-library).
+Even on a hit, JAX can compile programs during the analysis.
 Use the following fields in `summary.json` to compare like stages.
 
 | Field in `timing` | What it measures |
 | --- | --- |
-| `native_build_s` | Build and register the native kernels before analysis |
+| `native_build_s` | Check the cache, compile if needed and register the native kernels |
 | `analysis_including_correction_s` | Analysis from setup through dense reweighting, including JAX compilation |
 | `search_s` | Initial template search within the analysis |
 | `sampling_s` | Pilot and final sampling execution within the analysis |
 | `correction_s` | Dense reweighting within the analysis |
 
-Add only the build and analysis times to estimate compute time for a fresh invocation.
+Add only `native_build_s` and `analysis_including_correction_s` to estimate compute time for the invocation.
 Process startup, input preparation, downloads and writing results take additional time.
 For elapsed time from the shell, run `time jim-run gw150914.toml` with a fresh output directory.
 

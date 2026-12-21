@@ -189,6 +189,40 @@ The two-detector path also supports `"cpu"`.
 Select the JAX platform matching the backend if more than one is installed.
 See the [native kernel limits](likelihood.md#native-walk-and-stage-limits).
 
+### Reuse the native library
+
+For native CPU and CUDA runs on Linux and macOS, `jim-run` looks for a compatible compiled library before starting the analysis.
+Keep the compiler installed even for repeat runs.
+Jim uses it to check the build flags, target, toolchain and headers, including the generated ripple tables.
+Changes to those inputs trigger a new build.
+The cache stores only native code.
+Each invocation reads the current data and settings, runs inference and writes a new set of results.
+JAX compilation has a separate cache.
+
+By default, Jim uses `$XDG_CACHE_HOME/jimgw/native` or `~/.cache/jimgw/native` when `XDG_CACHE_HOME` is unset.
+Set `JIM_NATIVE_CACHE_DIR` to an absolute path to choose a different directory.
+Use a trusted location because Jim loads executable code from it.
+Jim creates a private directory if needed.
+An existing directory must belong to you and deny group and other access (mode `0700`).
+To bypass the cache for one run, use the following command.
+
+```bash
+JIM_NATIVE_CACHE_DIR=off jim-run bbh.toml
+```
+
+Check `native_cache` in `summary.json` or the run log.
+
+| Value | Meaning |
+| --- | --- |
+| `hit` | Jim verified and reused the library. |
+| `miss` | Jim built and saved a library because it found no valid match. |
+| `disabled` | Jim built the library with caching turned off or unsupported. |
+| `unavailable` | Jim built the library for this run because it could not safely check or save a cache entry. |
+
+Concurrent first runs can each compile a library.
+Jim publishes only complete entries.
+To free disk space, remove the `*.bin` files from Jim's native cache directory while no runs are using it.
+
 ### Choose the prior and schedule
 
 The three aligned-spin profiles generate Lightning configurations with a dedicated prior and sampling schedule.
@@ -211,7 +245,8 @@ The templates use a stopping tolerance `dlogz = 0.1` and at most 1,000 batches p
 Choose a fresh `output.dir` for each run.
 Jim saves the input TOML, a `summary.json` with corrected natural log evidence relative to noise, its estimated uncertainty, ESS retention and timings, and a `posterior.npz` with distinct draws from the 5,000 dense correction picks.
 The sampling time sums the pilot and final executions.
-Analysis time includes setup, runtime compilation and correction, with the native build reported separately.
+Analysis time includes setup, JAX compilation and correction.
+The separate `timing.native_build_s` field includes cache lookup, any native compilation and registration of the kernels.
 
 ```python
 import numpy as np

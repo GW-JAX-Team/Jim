@@ -287,6 +287,7 @@ def _sample(cfg: AlignedConfig, band, directory):
 
     from jimgw.core.single_event import fused
     from jimgw.core.single_event.aligned import native, staged
+    from jimgw.core.single_event.native_cache import NativeCache
 
     opt = cfg.sampler
     backend = opt.backend
@@ -299,10 +300,11 @@ def _sample(cfg: AlignedConfig, band, directory):
     arch = (
         str(device.compute_capability).replace(".", "") if backend == "cuda" else None
     )
-    logger.info("Building native %s kernels for %s", backend, device.device_kind)
+    logger.info("Preparing native %s kernels for %s", backend, device.device_kind)
+    cache = NativeCache()
     start = perf_counter()
     lib = fused.compile_native(
-        directory, backend, architecture=arch, waveform=True, fast=True
+        directory, backend, architecture=arch, waveform=True, fast=True, cache=cache
     )
     bindings = {
         "bin_kernel": fused.register_bins(lib, backend, project=True),
@@ -312,6 +314,7 @@ def _sample(cfg: AlignedConfig, band, directory):
         "exact_kernel": native.register_exact(lib, backend),
     }
     build = perf_counter() - start
+    logger.info("Native library cache: %s", cache.status)
     logger.info("Running search, pilots, final sampling and dense reweighting")
     result = staged.run(
         *band,
@@ -327,10 +330,12 @@ def _sample(cfg: AlignedConfig, band, directory):
         **bindings,
     )
     jax.effects_barrier()
-    return result, build, device.device_kind
+    return result, build, device.device_kind, cache.status
 
 
-def _write_results(out: Path, cfg: AlignedConfig, band, result, build, device):
+def _write_results(
+    out: Path, cfg: AlignedConfig, band, result, build, device, cache_status
+):
     from jimgw.core.single_event.aligned.likelihood import intervals
 
     correction = result.correction
@@ -370,6 +375,7 @@ def _write_results(out: Path, cfg: AlignedConfig, band, result, build, device):
         "log_evidence_error": float(correction.error),
         "ess_fraction": float(correction.ess_fraction),
         "stages": stages,
+        "native_cache": cache_status,
         "timing": {
             "native_build_s": build,
             "search_s": result.search_seconds,
@@ -423,8 +429,8 @@ def run_aligned(cfg: AlignedConfig, config: Path, *, check: bool) -> str:
         output = folder / "results"
         output.mkdir()
         (output / "config.toml").write_bytes(config.read_bytes())
-        result, build, device = _sample(cfg, band, folder)
-        _write_results(output, cfg, band, result, build, device)
+        result, build, device, cache_status = _sample(cfg, band, folder)
+        _write_results(output, cfg, band, result, build, device, cache_status)
         dest.mkdir()
         for file in output.iterdir():
             file.rename(dest / file.name)

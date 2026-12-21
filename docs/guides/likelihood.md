@@ -449,6 +449,13 @@ For CUDA, set `backend = "cuda"` and supply the GPU architecture to `compile_nat
 To run a small self-contained example, see `tests/integration/test_fast_aligned.py`.
 It constructs both signals in memory and checks the initial scores against a separate native walk.
 
+The fast path builds compact bin summaries and the calibration prior directly for each stage.
+The general calibration moments remain available for other walks and diagnostics.
+
+To reuse native libraries across Python processes, import `NativeCache` from `jimgw.core.single_event.native_cache` and pass `cache=NativeCache()` to `fused.compile_native`.
+The Python function builds from source by default.
+The [native CLI](cli.md#reuse-the-native-library) enables library reuse automatically.
+
 For repeated analyses in one Python process, compile the library and register all handlers once.
 Keep the values returned by the registration functions above and pass them to every `staged.run` call.
 The fast path can reuse JAX programs for initialization, sampling, conversion to physical coordinates,

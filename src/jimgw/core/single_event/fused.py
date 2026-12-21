@@ -35,6 +35,7 @@ def compile_native(
     grouped_variant=None,
     fast=False,
     native_arch=True,
+    cache=None,
 ):
     """Build the selected FFI handler explicitly outside the package.
 
@@ -50,6 +51,7 @@ def compile_native(
     variant enables end-to-end float32 walks with out-of-cube skipping,
     coalesced per-bin B-spline contractions, -use_fast_math on CUDA and
     SIMD vectorization on CPU, alongside the fused fp64 exact likelihood.
+    Pass a NativeCache to reuse a compatible build across processes.
     """
     source = Path(__file__).with_suffix(".cc")
     output = Path(directory).resolve() / f"aligned_{backend}.so"
@@ -157,19 +159,11 @@ def compile_native(
             output = output.with_name("fast_" + output.name)
         if shared_ratios:
             output = output.with_name("shared_" + output.name)
-        subprocess.run(
-            [
-                *args,
-                "-O3",
-                "-std=c++17",
-                "-shared",
-                f"-I{jax.ffi.include_dir()}",
-                str(source),
-                "-o",
-                str(output),
-            ],
-            check=True,
-        )
+        args.extend(["-O3", "-std=c++17", "-shared", f"-I{jax.ffi.include_dir()}"])
+        if cache is None:
+            subprocess.run([*args, str(source), "-o", str(output)], check=True)
+        else:
+            cache.build(args, source, Path(include), output)
     return output
 
 

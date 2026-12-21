@@ -524,7 +524,7 @@ def test_three_site_tables(edges):
 
 @pytest.mark.slow
 @pytest.mark.parametrize("sampler_type", ["lightning", "aligned"])
-def test_aligned_cli_posterior(tmp_path, sampler_type):
+def test_aligned_cli_posterior(tmp_path, sampler_type, monkeypatch):
     """Run a complete small event from TOML through the native sampler."""
     import json
     import tomllib
@@ -535,6 +535,16 @@ def test_aligned_cli_posterior(tmp_path, sampler_type):
     from jimgw.cli import app
 
     settings, f, data, psd, _ = _detector_band()
+    monkeypatch.setenv("JIM_NATIVE_CACHE_DIR", str(tmp_path / "cache"))
+    builds = []
+    run = subprocess.run
+
+    def track(command, *args, **kwargs):
+        if "-shared" in command and "-o" in command:
+            builds.append(command)
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", track)
     config = tmp_path / "event.toml"
     runner = CliRunner()
     init = runner.invoke(app, ["--init", str(config), "--profile", "aligned-bbh"])
@@ -575,6 +585,21 @@ def test_aligned_cli_posterior(tmp_path, sampler_type):
         assert rows["error"] == report["log_evidence_error"]
     again = runner.invoke(app, [str(config)])
     assert again.exit_code == 2 and "already exists" in again.output
+
+    jax.clear_caches()
+    raw["output"]["dir"] = "repeat"
+    config.write_text(tomli_w.dumps(raw))
+    repeat = runner.invoke(app, [str(config)], catch_exceptions=False)
+    assert repeat.exit_code == 0, repeat.output
+    other = tmp_path / "repeat"
+    summary = json.loads((other / "summary.json").read_text())
+    assert len(builds) == 1
+    assert report["native_cache"] == "miss"
+    assert summary["native_cache"] == "hit"
+    with np.load(out / "posterior.npz") as a, np.load(other / "posterior.npz") as b:
+        assert set(a.files) == set(b.files)
+        for key in a.files:
+            np.testing.assert_array_equal(a[key], b[key])
 
 
 def test_fast_three_site_prior():

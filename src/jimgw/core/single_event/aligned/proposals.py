@@ -1,8 +1,9 @@
 """Dense aligned-spin sampling coordinates and conditional phase controls."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -26,18 +27,22 @@ class Chart:
     shift: Callable
     minimum_scale: float = 0.0
 
+    @property
+    def mapping(self):
+        """Keep only the parameters needed to convert physical draws."""
+        return CoordinateMap(
+            self.model.coordinates,
+            self.model.settings["bounds"]["a_max"],
+            self.response,
+            self.shift,
+            self.minimum_scale or None,
+        )
+
     def scale(self, p):
-        """Keep all physical distances representable even near an antenna null."""
-        value = p["M_c"] ** (5 / 6) * self.response(p)
-        return jnp.maximum(value, self.minimum_scale) if self.minimum_scale else value
+        return self.mapping.scale(p)
 
     def segment(self, effective, q):
-        """Intersect the constant effective-spin line with both component limits."""
-        cap = self.model.settings["bounds"]["a_max"]
-        total = effective * (1 + q)
-        low = jnp.maximum(-cap, (total - cap) / q)
-        high = jnp.minimum(cap, (total + cap) / q)
-        return low, high - low
+        return self.mapping.segment(effective, q)
 
     def forward(self, x):
         """Map physical points on the open support to proposal coordinates."""
@@ -55,15 +60,7 @@ class Chart:
 
     def inverse(self, c):
         """Return physical coordinates and the inverse map's log absolute determinant."""
-        q = jnp.exp(c[1])
-        low, span = self.segment(c[2], q)
-        second = low + span * c[3]
-        first = (1 + q) * c[2] - q * second
-        x = c.at[1:4].set(jnp.stack([q, first, second]))
-        p = self.model.point(x)
-        scale = self.scale(p)
-        x = x.at[4].set(c[4] * scale).at[7].set(c[7] + self.shift(p))
-        return x, c[1] + jnp.log((1 + q) * span) + jnp.log(scale)
+        return self.mapping.inverse(c)
 
     def log_prior(self, c):
         """Pull back the normalized physical prior and exclude degenerate spin segments."""
@@ -72,6 +69,47 @@ class Chart:
     def pullback(self, c, physical):
         """Apply the inverse Jacobian once to a physical log density."""
         return pullback(self.inverse, c, physical)
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, eq=False)
+class CoordinateMap:
+    """Inverse parameters independent of the model's likelihood functions."""
+
+    coordinates: dense.PhysicalCoordinates
+    cap: float
+    response: Callable
+    shift: Callable
+    minimum_scale: float | None
+
+    def scale(self, p):
+        """Keep all physical distances representable even near an antenna null."""
+        value = p["M_c"] ** (5 / 6) * self.response(p)
+        return (
+            jnp.maximum(value, self.minimum_scale)
+            if self.minimum_scale is not None
+            else value
+        )
+
+    def segment(self, effective, q):
+        """Intersect the constant effective-spin line with both component limits."""
+        cap = self.cap
+        total = effective * (1 + q)
+        low = jnp.maximum(-cap, (total - cap) / q)
+        high = jnp.minimum(cap, (total + cap) / q)
+        return low, high - low
+
+    def inverse(self, c):
+        """Return physical coordinates and the inverse map's log absolute determinant."""
+        q = jnp.exp(c[1])
+        low, span = self.segment(c[2], q)
+        second = low + span * c[3]
+        first = (1 + q) * c[2] - q * second
+        x = c.at[1:4].set(jnp.stack([q, first, second]))
+        p = self.coordinates.point(x)
+        scale = self.scale(p)
+        x = x.at[4].set(c[4] * scale).at[7].set(c[7] + self.shift(p))
+        return x, c[1] + jnp.log((1 + q) * span) + jnp.log(scale)
 
 
 def pullback(inverse, c, physical):
@@ -90,6 +128,7 @@ def products(h, data, weight, mixed):
     return match, power
 
 
+@jax.tree_util.register_dataclass
 @dataclass(frozen=True, eq=False)
 class ChirpShift:
     """Leading inspiral time shift and its reference mass."""
@@ -131,6 +170,31 @@ def response_data(model):
     return detectors, gmst, weights, sensitivity
 
 
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, eq=False)
+class _Response:
+    """Network response with dynamic detector tensors and sidereal time."""
+
+    tensors: tuple
+    gmst: Array
+    weights: Array
+    modes: tuple = field(metadata={"static": True})
+
+    def __call__(self, p):
+        from ..detector import GroundBased2G
+
+        cos = jnp.cos(p["iota"])
+        total = 0.0
+        for tensor, modes, w in zip(
+            self.tensors, self.modes, self.weights, strict=True
+        ):
+            ant = GroundBased2G.antenna_from_tensor(
+                tensor, modes, p["ra"], p["dec"], p["psi"], self.gmst
+            )
+            total += w * ((ant["p"] * (1 + cos**2) / 2) ** 2 + (ant["c"] * cos) ** 2)
+        return jnp.sqrt(total)
+
+
 def aligned(model, *, reference_mass):
     """Use the fixed trigger angle for the proposal response, leaving physical rotation to the model."""
     mass = np.asarray(reference_mass)
@@ -139,14 +203,12 @@ def aligned(model, *, reference_mass):
     detectors, gmst, weights, sensitivity = response_data(model)
     band = model.band
 
-    def response(p):
-        cos = jnp.cos(p["iota"])
-        total = 0.0
-        for det, w in zip(detectors, weights, strict=True):
-            ant = det.antenna_pattern(p["ra"], p["dec"], p["psi"], gmst)
-            total += w * ((ant["p"] * (1 + cos**2) / 2) ** 2 + (ant["c"] * cos) ** 2)
-        return jnp.sqrt(total)
-
+    response = _Response(
+        tuple(d.tensor for d in detectors),
+        gmst,
+        weights,
+        tuple(tuple(d.polarization_mode) for d in detectors),
+    )
     return Chart(
         model, response, phase_slope(band.grid, sensitivity.sum(axis=0), float(mass))
     )

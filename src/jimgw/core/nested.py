@@ -281,7 +281,11 @@ def sample(
         def execute(name, fn, *args):
             return fn(*args)
 
-    initialize = jax.jit(evaluate)
+    initialize = (
+        fast_walk.initial_program(chunk_size)
+        if fast_walk is not None
+        else jax.jit(evaluate)
+    )
     initial, transitions = random.split(random.key(seed))
     points = []
     levels = []

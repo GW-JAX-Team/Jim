@@ -396,7 +396,28 @@ class Walk(NamedTuple):
             + sites * nodes * (3 * nodes + 11)
         )
 
+    def initial_program(self, chunk_size):
+        """Bind this stage's tables to the shared initialization program."""
+        return WalkProgram(self.target, 1, self.candidates, self.buffers, chunk_size)
+
+    @property
+    def buffers(self):
+        """The event-dependent arguments of the native walk and stage."""
+        return self.config, self.box, self.grid, self.data, self.sigma
+
     def stage(self, n, k, limit, tolerance, trace):
+        """Bind a fixed native schedule and the current event tables."""
+        return WalkProgram(
+            self.target,
+            self.steps,
+            self.candidates,
+            self.buffers,
+            schedule=(n, k, limit, tolerance, trace),
+        )
+
+    def _run_stage(
+        self, n, k, limit, tolerance, trace, key, points, scores, counts, scales
+    ):
         from ripplegw.waveforms.cbc import aligned
 
         from ...nested import SamplerState
@@ -428,43 +449,39 @@ class Walk(NamedTuple):
             else aligned.tables.QNMData_fdamp
         )
 
-        @jax.jit
-        def run(key, points, scores, counts, scales):
-            words = jax.random.key_data(key).reshape(2)
-            _, live, history, accepts, logs, state, *_ = call(
-                points,
-                scores,
-                words,
-                scales,
-                self.config,
-                self.box,
-                self.grid,
-                self.data,
-                self.sigma,
-                rd,
-                damp,
-                steps=np.int64(self.steps),
-                tolerance=np.float64(tolerance),
-            )
-            records = (
-                (logs[:, :, :10], logs[:, :, 10:20], logs[:, :, 20].astype(jnp.int32))
-                if trace
-                else ()
-            )
-            return SamplerState(
-                state[0].astype(jnp.int32),
-                live[:, :10],
-                live[:, 10],
-                history,
-                accepts,
-                state[1],
-                state[2],
-                state[3],
-                state[4] != 0,
-                records,
-            )
-
-        return run
+        words = jax.random.key_data(key).reshape(2)
+        _, live, history, accepts, logs, state, *_ = call(
+            points,
+            scores,
+            words,
+            scales,
+            self.config,
+            self.box,
+            self.grid,
+            self.data,
+            self.sigma,
+            rd,
+            damp,
+            steps=np.int64(self.steps),
+            tolerance=np.float64(tolerance),
+        )
+        records = (
+            (logs[:, :, :10], logs[:, :, 10:20], logs[:, :, 20].astype(jnp.int32))
+            if trace
+            else ()
+        )
+        return SamplerState(
+            state[0].astype(jnp.int32),
+            live[:, :10],
+            live[:, 10],
+            history,
+            accepts,
+            state[1],
+            state[2],
+            state[3],
+            state[4] != 0,
+            records,
+        )
 
     def initial_scores(self, points):
         """Use the replacement kernel, including its open support and volume."""
@@ -527,6 +544,36 @@ class Walk(NamedTuple):
             damp,
         )
         return x, y, count if trace else count.sum(dtype=jnp.int32), jnp.any(bad)
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, eq=False)
+class WalkProgram:
+    """Share one function per layout while keeping each event's inputs dynamic."""
+
+    target: str = field(metadata={"static": True})
+    steps: int = field(metadata={"static": True})
+    candidates: int = field(metadata={"static": True})
+    buffers: tuple[jax.Array, ...]
+    chunk_size: int | None = field(default=None, metadata={"static": True})
+    schedule: tuple[int, int, int, float, bool] | None = field(
+        default=None, metadata={"static": True}
+    )
+
+    @jax.jit
+    def __call__(self, *args):
+        walk = Walk(self.target, self.steps, *self.buffers, self.candidates)
+        if self.schedule is not None:
+            return walk._run_stage(*self.schedule, *args)
+        (points,) = args
+        if self.chunk_size is None:
+            return walk.initial_scores(points)
+        chunks = points.reshape(-1, self.chunk_size, points.shape[-1])
+        return jax.lax.map(walk.initial_scores, chunks).reshape(-1)
+
+    def lower(self, *args):
+        """Bind these tables for callers explicitly lowering one stage."""
+        return jax.jit(self).lower(*args)
 
 
 @jax.jit

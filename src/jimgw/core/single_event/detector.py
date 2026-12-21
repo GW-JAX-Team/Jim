@@ -643,10 +643,15 @@ class GroundBased2G(Detector):
         Returns:
             dict[str, Complex]: Dictionary mapping polarization names to their antenna pattern values.
         """
-        detector_tensor = self.tensor
+        return self.antenna_from_tensor(
+            self.tensor, self.polarization_mode, ra, dec, psi, gmst
+        )
 
+    @staticmethod
+    def antenna_from_tensor(detector_tensor, modes, ra, dec, psi, gmst):
+        """Project the given detector tensor without binding the entire site."""
         antenna_patterns = {}
-        for polarization in self.polarization_mode:
+        for polarization in modes:
             wave_tensor = polarization.tensor_from_sky(ra, dec, psi, gmst)
             antenna_patterns[polarization.name] = jnp.einsum(
                 "ij,ij...->...", detector_tensor, wave_tensor

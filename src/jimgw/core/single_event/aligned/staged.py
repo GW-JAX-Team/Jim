@@ -110,11 +110,16 @@ class _Execution:
         self.compile_seconds = self.execute_seconds = 0.0
 
     def __call__(self, name, fn, *args):
+        if isinstance(fn, native.WalkProgram):
+            # Lower the shared method with explicit buffers, not a bound method
+            # that captures this event's tables as constants.
+            args = (fn, *args)
+            fn = native.WalkProgram.__call__
         if name not in self.compiled:
             start = perf_counter()
             executable = fn.lower(*args).compile()
             self.compile_seconds += perf_counter() - start
-            hlo = executable.as_text()
+            hlo = executable.as_text() or ""
             if self.walk_kernel and (
                 name == "walk" or native.is_fast_target(self.walk_kernel)
             ):
@@ -232,10 +237,13 @@ def search_fiducial(trigger, *, tidal):
     return Fiducial(intrinsic, trigger.arrival)
 
 
-def _physical(chart, result):
+def _physical(chart, result, *, fast=False):
     # The Jacobian belongs in the sampled ordinate, never in the ranking
     # likelihood. Preserve the weights and evidence from that quadrature.
-    points, logdet = jax.jit(jax.vmap(chart.inverse))(result.points)
+    if fast:
+        points, logdet = coordinates.batch_inverse(chart, result.points)
+    else:
+        points, logdet = jax.jit(jax.vmap(chart.inverse))(result.points)
     points = np.asarray(points)
     levels = result.log_density - np.asarray(logdet)
     lo, hi = chart.model.bounds.T
@@ -461,7 +469,8 @@ def run(
         final = Schedule(2048, 1024 if tidal else 512, 112)
     plans = [pilot] * (1 if tidal else 2) + [final]
     records = []
-    prior = jax.jit(jax.vmap(model.log_prior))
+    is_fast_walk = walk_kernel is not None and native.is_fast_target(walk_kernel)
+    prior = model.batch_prior if is_fast_walk else jax.jit(jax.vmap(model.log_prior))
     for index, plan in enumerate(plans):
         t = perf_counter()
         last = index == len(plans) - 1
@@ -470,7 +479,6 @@ def run(
         fast_tables = []
         score = None
         bins = None
-        is_fast_walk = walk_kernel is not None and native.is_fast_target(walk_kernel)
         if binned_reweight or (not last and pilot_factory is not None):
             if binned_reweight:
                 options = {} if bin_kernel is None else {"bin_kernel": bin_kernel}
@@ -571,7 +579,7 @@ def run(
         levels = None
         if chart is not None:
             levels = result.log_density
-            result = _physical(chart, result)
+            result = _physical(chart, result, fast=is_fast_walk)
         indices = scores = ()
         refit_seconds = 0.0
         current = fid

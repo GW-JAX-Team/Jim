@@ -302,6 +302,16 @@ def test_fast_walk_and_stage(fast_lib, tidal, sites, monkeypatch):
     ).astype(np.float32)
     u0[0] = u_truth.astype(np.float32)
 
+    # Send the same points through different physical support tables. A
+    # fresh direct evaluation provides the reference for each set of bounds.
+    narrow = walk._replace(config=walk.config.at[9].set(truth[4] / 2))
+    expected = [np.asarray(w.initial_scores(u0)) for w in (walk, narrow)]
+    assert np.isfinite(expected[0][0]) and np.isneginf(expected[1][0])
+    np.testing.assert_array_equal(walk.initial_program(4)(u0), expected[0])
+    with jax.no_tracing():
+        np.testing.assert_array_equal(narrow.initial_program(4)(u0), expected[1])
+        np.testing.assert_array_equal(walk.initial_program(4)(u0), expected[0])
+
     # Mismatched packed layout must fail before reading detector rows.
     corrupted = walk._replace(
         grid=walk.grid.at[-2, 3].set(1),
@@ -321,6 +331,10 @@ def test_fast_walk_and_stage(fast_lib, tidal, sites, monkeypatch):
         )
         jax.block_until_ready(result)
 
+    run_stage(walk)
+    with pytest.raises(Exception, match="fast stage grid metadata"):
+        run_stage(walk._replace(grid=walk.grid.at[-1, 1].set(0)))
+    run_stage(walk)
     with pytest.raises(Exception, match="fast stage grid metadata"):
         run_stage(corrupted)
 
@@ -547,3 +561,101 @@ def test_aligned_cli_posterior(tmp_path, sampler_type):
         assert rows["error"] == report["log_evidence_error"]
     again = runner.invoke(app, [str(config)])
     assert again.exit_code == 2 and "already exists" in again.output
+
+
+@pytest.mark.parametrize("tidal", [False, True])
+def test_fast_coordinates_across_events(tidal):
+    """Match scalar transforms after changing the reference, sky and prior."""
+    settings, f, data, psd, truth = _detector_band(tidal=tidal)
+    changed = {
+        **settings,
+        "gps": settings["gps"] + 600.0,
+        "start": settings["start"] + 600.0,
+        "detectors": settings["detectors"][::-1],
+        "truth": {"ra": 2.4, "dec": 0.1},
+        "bounds": {**settings["bounds"], "d_L": [truth[4] / 2, truth[4] * 1.3]},
+    }
+    models, charts = [], []
+    for config, mass in ((settings, truth[0]), (changed, truth[0] * 1.0001)):
+        model = likelihood.from_band(config, f, data, psd, fixed_geometry=True)
+        chart, bounds = proposals.sampling_chart(model, mass)
+        if not tidal:
+            chart, _ = coordinates.detector_chart(chart, bounds)
+        models.append(model)
+        charts.append(chart)
+
+    x = jax.numpy.asarray(np.stack([truth, truth])).at[1, 4].multiply(1.5)
+    c = jax.vmap(charts[0].forward)(x)
+    expected = [jax.vmap(chart.inverse)(c) for chart in charts]
+    priors = [jax.vmap(model.log_prior)(x) for model in models]
+    assert expected[0][0][0, 4] != expected[1][0][0, 4]
+    assert expected[0][0][0, 7] != expected[1][0][0, 7]
+    assert priors[0][0] != priors[1][0]
+    assert np.isfinite(priors[0]).all() and np.isneginf(priors[1][1])
+    coordinates.batch_inverse(charts[0], c)
+    models[0].batch_prior(x)
+    for i in (1, 0):
+        with jax.no_tracing():
+            actual = coordinates.batch_inverse(charts[i], c)
+            prior = models[i].batch_prior(x)
+        for a, b in zip(actual, expected[i], strict=True):
+            np.testing.assert_allclose(a, b, rtol=1e-13, atol=1e-14)
+        np.testing.assert_allclose(prior, priors[i], rtol=1e-13, atol=1e-14)
+
+
+@pytest.mark.parametrize("tidal", [False, True])
+def test_fast_repeat(fast_lib, tidal):
+    """Reuse the library, rebuild every model and check the whole second call."""
+    from dataclasses import fields
+
+    from jax import monitoring
+
+    band = _detector_band(tidal=tidal)[:4]
+    plan = staged.Schedule(24, 6, 8)
+    options = {
+        "seed": 5,
+        "pilot": plan,
+        "final": plan,
+        "chunk_size": 6,
+        "dlogz": 2.0,
+        "max_iter": 300,
+        "binned_reweight": True,
+        "detector_frame": not tidal,
+        "fixed_geometry": True,
+        "bin_kernel": fused.register_bins(fast_lib, BACKEND, project=True),
+        "waveform_kernel": ripple_native.register(fast_lib, BACKEND),
+        "density_kernels": native.register(fast_lib, BACKEND),
+        "walk_kernel": native.register_walk(fast_lib, BACKEND, stage=True),
+        "exact_kernel": native.register_exact(fast_lib, BACKEND),
+        "banded": True,
+    }
+    events = []
+
+    def record(event, start, end, **metadata):
+        if event.startswith("/jax/core/compile/"):
+            events.append((event.rsplit("/", 1)[-1], metadata.get("fun_name")))
+
+    monitoring.register_event_time_span_listener(record)
+    try:
+        first = staged.run(*band, **options)
+        jax.effects_barrier()
+        assert any(kind == "backend_compile_duration" for kind, _ in events)
+        events.clear()
+        second = staged.run(*band, **options)
+        jax.effects_barrier()
+    finally:
+        monitoring.unregister_event_time_span_listener(record)
+    assert not events, events
+    for a, b in zip(first.stages, second.stages, strict=True):
+        assert a.refit_indices == b.refit_indices
+        assert a.refit_scores == b.refit_scores
+        np.testing.assert_array_equal(a.sampling_log_density, b.sampling_log_density)
+        for key in fields(a.posterior):
+            np.testing.assert_array_equal(
+                getattr(a.posterior, key.name), getattr(b.posterior, key.name)
+            )
+    assert np.isfinite(first.correction.log_evidence)
+    for key in fields(first.correction):
+        np.testing.assert_array_equal(
+            getattr(first.correction, key.name), getattr(second.correction, key.name)
+        )

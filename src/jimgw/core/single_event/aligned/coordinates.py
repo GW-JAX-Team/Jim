@@ -1,7 +1,8 @@
 """Detector-frame sky angles and arrival time for aligned sampling."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -63,6 +64,25 @@ class Geometry:
             )
         return c
 
+    @property
+    def rotation(self):
+        """Separate the dynamic sky frame from the choice of coordinates."""
+        return _Rotation(self.gmst, self.frame, self.light, self.sky, self.time)
+
+    def inverse(self, c):
+        """Restore geocentric angles and time."""
+        return self.rotation.inverse(c)
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, eq=False)
+class _Rotation:
+    gmst: float
+    frame: np.ndarray
+    light: np.ndarray
+    sky: bool = field(metadata={"static": True})
+    time: bool = field(metadata={"static": True})
+
     def inverse(self, c):
         """Restore equatorial angles before evaluating Jim's response scale."""
         det = 0.0
@@ -116,9 +136,25 @@ class DetectorChart:
 
     def inverse(self, c):
         """Accumulate the inverse log Jacobians exactly once."""
-        u, extra = self.geometry.inverse(c)
-        x, det = self.base.inverse(u)
-        return x, det + extra
+        return _inverse(self.base.mapping, self.geometry.rotation, c)
+
+
+def _inverse(mapping, rotation, c):
+    if rotation is None:
+        return mapping.inverse(c)
+    u, extra = rotation.inverse(c)
+    x, det = mapping.inverse(u)
+    return x, det + extra
+
+
+_inverse_rows = jax.jit(jax.vmap(_inverse, in_axes=(None, None, 0)))
+
+
+def batch_inverse(chart, points):
+    """Reuse the inverse program across native chirp-shift stages."""
+    if isinstance(chart, DetectorChart):
+        return _inverse_rows(chart.base.mapping, chart.geometry.rotation, points)
+    return _inverse_rows(chart.mapping, None, points)
 
 
 def detector_chart(base, bounds):

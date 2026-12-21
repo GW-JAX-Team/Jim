@@ -449,11 +449,16 @@ For CUDA, set `backend = "cuda"` and supply the GPU architecture to `compile_nat
 To run a small self-contained example, see `tests/integration/test_fast_aligned.py`.
 It constructs both signals in memory and checks the initial scores against a separate native walk.
 
-When running several analyses in one Python process, register the library once and pass the same `exact_kernel` to each `staged.run` call.
-JAX can then reuse the compiled dense likelihood for matching array shapes and dtypes on the same device.
-Jim supplies the current strain, weights, calibration and event settings on each call.
-Changing the batch size, frequency grid length or detector count can require a new compilation.
-This reuse applies to dense refits and reweighting. The search and sampling stages can still compile separately.
+For repeated analyses in one Python process, compile the library and register all handlers once.
+Keep the values returned by the registration functions above and pass them to every `staged.run` call.
+The fast path can reuse JAX programs for initialization, sampling, conversion to physical coordinates,
+prior evaluation and dense scoring. Jim supplies the current event data, calibration, geometry,
+bounds and reference values at each call.
+
+Reuse depends on the device, handlers, array shapes, dtypes and static options.
+Changing the sampling schedule, detector count, frequency grid length or batch size can trigger compilation.
+Even with the same settings, a different number of bins or posterior rows can change array shapes.
+The time reported for explicit compilation includes looking up cached programs and checking dispatch.
 Separate `jim-run` processes do not share this in-memory cache.
 
 #### Native walk and stage limits

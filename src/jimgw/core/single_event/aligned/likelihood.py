@@ -1,7 +1,7 @@
 """Dense aligned adapters for a scalar likelihood and a normalized physical prior."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import jax
@@ -51,11 +51,20 @@ def prior_normalization(s):
 
 def physical_prior(s):
     """Normalize each factor in physical coordinates including the component mass Jacobian."""
-    norm = prior_normalization(s)
-    tidal = s["lambda_max"]
-    cap = s["bounds"]["a_max"]
+    return _PhysicalPrior(
+        prior_normalization(s), s["bounds"]["a_max"], s["lambda_max"] is None
+    )
 
-    def evaluate(p):
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, eq=False)
+class _PhysicalPrior:
+    norm: float
+    cap: float
+    free_sky: bool = field(metadata={"static": True})
+
+    def __call__(self, p):
+        cap = self.cap
         q = p["q"]
         result = (
             jnp.log(p["M_c"])
@@ -63,18 +72,41 @@ def physical_prior(s):
             - 1.2 * jnp.log(q)
             + 2 * jnp.log(p["d_L"])
             + jnp.log(jnp.sin(p["iota"]))
-            - norm
+            - self.norm
         )
         for key in ("chi_1", "chi_2"):
             # The aligned projection of a uniform spin magnitude has an integrable pole at zero.
             result += jnp.log(
                 jnp.log(cap / jnp.maximum(abs(p[key]), 1e-300)) / (2 * cap)
             )
-        if tidal is None:
+        if self.free_sky:
             result += jnp.log(jnp.cos(p["dec"]))
         return result
 
-    return evaluate
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, eq=False)
+class PhysicalCoordinates:
+    """Ordered parameters and fixed sky values without any event closures."""
+
+    names: tuple[str, ...] = field(metadata={"static": True})
+    sky: dict
+
+    def point(self, x):
+        """Attach the fixed sky for the tidal case."""
+        if x.shape != (len(self.names),) or x.dtype != jnp.float64:
+            raise ValueError("Expected a double precision physical vector")
+        return dict(zip(self.names, x, strict=True)) | self.sky
+
+
+def _bounded_prior(prior, coordinates, bounds, x):
+    lo, hi = bounds.T
+    return jnp.where(
+        jnp.all((x > lo) & (x < hi)), prior(coordinates.point(x)), -jnp.inf
+    )
+
+
+_batch_prior = jax.jit(jax.vmap(_bounded_prior, in_axes=(None, None, None, 0)))
 
 
 class FixedSites(NamedTuple):
@@ -122,21 +154,28 @@ class Dense:
         """Integration bounds in physical units."""
         return np.array(list(intervals(self.settings).values()), dtype=float)
 
+    @property
+    def coordinates(self):
+        """Parameter metadata used by the prior and inverse chart."""
+        names = self.names
+        sky = (
+            {}
+            if "ra" in names
+            else {k: self.settings["truth"][k] for k in ("ra", "dec")}
+        )
+        return PhysicalCoordinates(names, sky)
+
     def point(self, x):
         """Attach the fixed sky for the tidal case."""
-        if x.shape != (len(self.names),) or x.dtype != jnp.float64:
-            raise ValueError("Expected a double precision physical vector")
-        p = dict(zip(self.names, x, strict=True))
-        if "ra" not in p:
-            p.update({k: self.settings["truth"][k] for k in ("ra", "dec")})
-        return p
+        return self.coordinates.point(x)
 
     def log_prior(self, x):
         """Return minus infinity outside the open prior support."""
-        lo, hi = self.bounds.T
-        return jnp.where(
-            jnp.all((x > lo) & (x < hi)), self.prior(self.point(x)), -jnp.inf
-        )
+        return _bounded_prior(self.prior, self.coordinates, self.bounds, x)
+
+    def batch_prior(self, points):
+        """Share the physical prior program across refits and corrections."""
+        return _batch_prior(self.prior, self.coordinates, self.bounds, points)
 
     def log_likelihood(self, x):
         """Phase and calibration marginalized log likelihood relative to noise."""

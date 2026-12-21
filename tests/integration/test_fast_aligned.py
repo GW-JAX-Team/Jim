@@ -30,7 +30,7 @@ ripple_native = pytest.importorskip(
 BACKEND = "cuda" if jax.default_backend() == "gpu" else "cpu"
 
 
-def _two_detector_band(*, tidal=False):
+def _detector_band(*, tidal=False, sites=2):
     if tidal:
         f = np.arange(30.0, 512.0, 0.5, dtype=np.float64)
         df = 0.5
@@ -50,9 +50,10 @@ def _two_detector_band(*, tidal=False):
             "sigma_phi": np.full(10, 0.02),
         }
 
+    names = ["H1", "L1", "V1"][:sites]
     settings = {
-        "detectors": ["H1", "L1"],
-        "calibration": {"H1": make_cal(1), "L1": make_cal(2)},
+        "detectors": names,
+        "calibration": {d: make_cal(i) for i, d in enumerate(names, 1)},
         "gps": 1126259462.4,
         "start": 1126259460.4,
         "waveform": "IMRPhenomD_NRTidalv2" if tidal else "IMRPhenomD",
@@ -70,14 +71,11 @@ def _two_detector_band(*, tidal=False):
         },
     }
     psd_val = np.full_like(f, 1e-46 if tidal else 1e-45)
-    psd = {"H1": psd_val.copy(), "L1": psd_val.copy()}
+    psd = {d: psd_val.copy() for d in names}
     psd["H1"][0] = np.inf
 
     # Inject a clean signal so log-likelihoods are realistic O(100-200).
-    base_data = {
-        "H1": np.zeros_like(f, dtype=np.complex128),
-        "L1": np.zeros_like(f, dtype=np.complex128),
-    }
+    base_data = {d: np.zeros_like(f, dtype=np.complex128) for d in names}
     tmp_model = likelihood.from_band(settings, f, base_data, psd, fixed_geometry=True)
     if tidal:
         truth = np.array(
@@ -85,8 +83,8 @@ def _two_detector_band(*, tidal=False):
         )
     else:
         truth = np.array([29.5, 0.8, 0.1, -0.1, 500.0, 0.8, 1.1, 0.01, 1.9, -0.7])
-    h_h1, h_l1 = tmp_model.band.project(tmp_model.point(truth), tmp_model.band.grid)
-    data = {"H1": np.asarray(h_h1), "L1": np.asarray(h_l1)}
+    signals = tmp_model.band.project(tmp_model.point(truth), tmp_model.band.grid)
+    data = {d: np.asarray(h) for d, h in zip(names, signals, strict=True)}
     return settings, f, data, psd, truth
 
 
@@ -161,7 +159,7 @@ def fast_lib(tmp_path_factory):
 @pytest.mark.parametrize("tidal", [False, True])
 def test_exact_likelihood_matches_jax(fast_lib, tidal):
     """Check fused fp64 exact likelihood matches JAX fp64 on BBH and BNS."""
-    settings, f, data, psd, truth = _two_detector_band(tidal=tidal)
+    settings, f, data, psd, truth = _detector_band(tidal=tidal)
     model = likelihood.from_band(settings, f, data, psd, fixed_geometry=True)
     exact_target = native.register_exact(fast_lib, BACKEND)
     exact_fn = native.exact_likelihood(model, exact_target, phase_fallback=True)
@@ -183,7 +181,7 @@ def test_exact_likelihood_matches_jax(fast_lib, tidal):
 
 def test_exact_strict_invalid_shift(fast_lib):
     """Distinguish a failed strict expansion from explicit phase fallback."""
-    settings, f, data, psd, truth = _two_detector_band(tidal=True)
+    settings, f, data, psd, truth = _detector_band(tidal=True)
     model = likelihood.from_band(settings, f, data, psd, fixed_geometry=True)
     target = native.register_exact(fast_lib, BACKEND)
     truth[4], truth[7] = 20.1, 0.05
@@ -198,10 +196,13 @@ def test_exact_strict_invalid_shift(fast_lib):
         native.exact_likelihood(model, target)
 
 
-@pytest.mark.parametrize("tidal", [False, True])
-def test_fast_walk_and_stage(fast_lib, tidal, monkeypatch):
+@pytest.mark.parametrize(
+    ("tidal", "sites"),
+    [(False, 2), (True, 2)] + ([(True, 3)] if BACKEND == "cuda" else []),
+)
+def test_fast_walk_and_stage(fast_lib, tidal, sites, monkeypatch):
     """Check fast native walk scoring and end-to-end staged.run convergence."""
-    settings, f, data, psd, truth = _two_detector_band(tidal=tidal)
+    settings, f, data, psd, truth = _detector_band(tidal=tidal, sites=sites)
     wf_target = ripple_native.register(fast_lib, BACKEND)
     bin_target = fused.register_bins(fast_lib, BACKEND, project=True)
     density_targets = native.register(fast_lib, BACKEND)
@@ -266,7 +267,9 @@ def test_fast_walk_and_stage(fast_lib, tidal, monkeypatch):
     # Mismatched packed layout must fail before reading detector rows.
     corrupted = walk._replace(
         grid=walk.grid.at[-2, 3].set(1),
-        data=jax.numpy.zeros((2, 12 * ((len(walk.grid) - 2) // 3) + 10, 4), dtype="f"),
+        data=jax.numpy.zeros(
+            (sites, 12 * ((len(walk.grid) - 2) // 3) + 10, 4), dtype="f"
+        ),
     )
     with pytest.raises(Exception, match="fast walk grid metadata"):
         jax.block_until_ready(
@@ -284,23 +287,41 @@ def test_fast_walk_and_stage(fast_lib, tidal, monkeypatch):
         run_stage(corrupted)
 
     # Check the native handlers directly, bypassing Python table preparation.
-    for sites in (1, 3):
-        idx = np.arange(sites) % 2
+    for count in (1, 5 - sites):
+        idx = np.arange(count) % sites
+        # A two-site table cannot be padded to three, or vice versa.
+        bad_tag = BACKEND == "cuda" and count != 1
         wrong_sites = walk._replace(
             data=walk.data[idx],
             sigma=walk.sigma[idx],
             config=jax.numpy.concatenate(
-                [walk.config[:44], walk.config[44:].reshape(2, 13)[idx].ravel()]
+                [walk.config[:44], walk.config[44:].reshape(sites, 13)[idx].ravel()]
             ),
         )
-        with pytest.raises(Exception, match="Inconsistent walk buffers"):
+        mismatch = "fast walk grid metadata" if bad_tag else "Inconsistent walk buffers"
+        with pytest.raises(Exception, match=mismatch):
             jax.block_until_ready(
                 wrong_sites.run(
                     u0, np.zeros(8, dtype="f"), np.float32(0), zero(u0), True
                 )
             )
-        with pytest.raises(Exception, match="Inconsistent native stage buffers"):
+        mismatch = (
+            "fast stage grid metadata"
+            if bad_tag
+            else "Inconsistent native stage buffers"
+        )
+        with pytest.raises(Exception, match=mismatch):
             run_stage(wrong_sites)
+    if sites == 3:
+        # Corrupt only Virgo's last metadata block, leaving the LIGO rows intact.
+        row = -32 if walk.grid[-2, 3] else -10
+        invalid = walk._replace(data=walk.data.at[2, row, 0].set(-1))
+        with pytest.raises(Exception, match="fast walk grid metadata"):
+            jax.block_until_ready(
+                invalid.run(u0, np.zeros(8, dtype="f"), np.float32(0), zero(u0), True)
+            )
+        with pytest.raises(Exception, match="fast stage grid metadata"):
+            run_stage(invalid)
 
     _pts, scores, acc, bad = walk.run(
         u0,
@@ -396,3 +417,40 @@ def test_fast_walk_and_stage(fast_lib, tidal, monkeypatch):
     assert np.isfinite(result.correction.log_evidence)
     assert result.correction.ess_fraction > 0.90
     assert len(seen) >= 2
+
+
+@pytest.mark.parametrize("edges", [64, 566, 1024])
+def test_three_site_tables(edges):
+    """Cover both compact and windowed grids, including the third arrival."""
+    names = ["H1", "L1", "V1"]
+    f = np.geomspace(20, 2000, edges)
+    settings = {
+        "gps": 2.0,
+        "start": 0.0,
+        "detectors": names,
+        "calibration": {d: {"f": np.geomspace(20, 2000, 10)} for d in names},
+    }
+    meta = (
+        np.full(edges, 1e-22),
+        np.zeros(edges),
+        np.array([2.0, 2.01, 1.98]),
+        [np.full((edges - 1, 4), i) for i in [1, 2, 3]],
+        [np.full((edges - 1, 3), i) for i in [4, 5, 6]],
+        [np.log(f[:-1])] * 3,
+    )
+    grid, data = map(np.asarray, native._fast_pack(f, meta, settings))
+    places = 32 * ((edges + 31) // 32)
+    assert grid.shape == (3 * places + 2, 4)
+    np.testing.assert_array_equal(grid[-1], np.float32([0, edges, -0.02, 3]))
+    assert bool(grid[-2, 3]) == (edges > 64)
+    assert data.shape[0] == 3
+    np.testing.assert_array_equal(data[:, 0, 0], [1, 2, 3])
+    np.testing.assert_array_equal(data[:, places, 0], [4, 5, 6])
+    with pytest.raises(ValueError, match="detector"):
+        native._fast_pack(f, (*meta[:2], meta[2][:2], *meta[3:]), settings)
+    with pytest.raises(ValueError, match="detector"):
+        native._fast_pack(f, (*meta[:3], meta[3][:2], *meta[4:]), settings)
+    with pytest.raises(ValueError, match="detector"):
+        native._fast_pack(f, meta, dict(settings, detectors=["H1", "L1", "L1"]))
+    with pytest.raises(ValueError, match="edge grid"):
+        native._fast_pack(np.geomspace(20, 2000, 1025), meta, settings)

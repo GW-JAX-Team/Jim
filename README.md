@@ -52,7 +52,9 @@ After cloning the repository, run `uv sync` to create a virtual environment with
 
 ## Experimental aligned-spin inference
 
-Jim can run staged nested sampling with IMRPhenomD or IMRPhenomD_NRTidalv2 on two detectors.
+Jim can run staged nested sampling with IMRPhenomD or IMRPhenomD_NRTidalv2.
+The fast CUDA walk supports networks of two or three detectors.
+The fast CPU walk supports two detectors.
 The optional native backend combines waveform evaluation, detector projection and likelihood evaluation with the sampling loop on CPU or CUDA.
 The standard Jim likelihood remains available.
 

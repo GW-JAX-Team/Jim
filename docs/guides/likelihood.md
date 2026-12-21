@@ -410,7 +410,9 @@ weight integration and posterior correction remain outside the graph.
 ### Fast mixed-precision sampling
 
 The fast build uses single precision for the binned waveform and double precision for prior support, dense refits and posterior reweighting.
-It requires two detectors, ten calibration nodes per detector, banded calibration and a chirp time shift.
+Use ten calibration nodes per detector, banded calibration and a chirp time shift.
+The fast CPU build requires two detectors.
+The fast CUDA build selects a two- or three-detector kernel from the packed network.
 Use the same library for all handlers.
 The following example assumes conditioned data for an aligned binary black hole and uses the joint detector coordinates.
 For the tidal model, set `detector_frame=False`.
@@ -466,6 +468,8 @@ requires at least three fit edges.
   positive signed 32-bit integer. The stopping tolerance must be finite
   and positive.
 
-The fast variant requires exactly two detectors and ten calibration nodes per detector.
-The native walk and stage handlers check both requirements before reading the packed tables.
+The fast variant requires ten calibration nodes per detector.
+It supports up to 320 bin edges for two detectors on CPU and CUDA, and up to 1,024 edges for three detectors on CUDA.
+For example, to analyze a tidal signal from H1, L1 and V1, supply the data, noise spectra and calibration for all three sites, set `settings["detectors"] = ["H1", "L1", "V1"]` and use `detector_frame=False`.
+The walk and stage handlers check the detector dimensions, calibration layout and packed table metadata before launching the sampler.
 Available memory can impose smaller limits.

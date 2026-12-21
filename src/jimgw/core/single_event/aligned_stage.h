@@ -297,33 +297,10 @@ struct StageGraph {
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, int(sort_smem)));
     STAGE_TRY(append(body,&sort,nullptr,sort_fn,sort_grid,sort_threads,args,sort_smem));
 
-    const bool win = cfg.use_window != 0, sh = cfg.shared_basis != 0;
-    void* fn = nullptr;
-    int groups = 0, threads = 0;
-    size_t smem = 0;
-    if (win) {
-      fn = (void*)fast_constrained_walk<3, true, 0>;
-      groups = FastGroup<3>::blocks(int(p.w.rows));
-      threads = FastGroup<3>::kThreads;
-      smem = fast_group_bytes<3>(cfg.places, true, sh);
-      STAGE_TRY(cudaFuncSetAttribute(fast_constrained_walk<3, true, 0>,
-                                     cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
-    } else if (cfg.epl == 2) {
-      fn = (void*)fast_constrained_walk<5, false, 2>;
-      groups = FastGroup<5>::blocks(int(p.w.rows));
-      threads = FastGroup<5>::kThreads;
-      smem = fast_group_bytes<5>(cfg.places, false, sh);
-      STAGE_TRY(cudaFuncSetAttribute(fast_constrained_walk<5, false, 2>,
-                                     cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
-    } else {
-      fn = (void*)fast_constrained_walk<5, false, 0>;
-      groups = FastGroup<5>::blocks(int(p.w.rows));
-      threads = FastGroup<5>::kThreads;
-      smem = fast_group_bytes<5>(cfg.places, false, sh);
-      STAGE_TRY(cudaFuncSetAttribute(fast_constrained_walk<5, false, 0>,
-                                     cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
-    }
-    STAGE_TRY(append(body,&walk,&sort,fn,groups,threads,walk_args,unsigned(smem)));
+    const auto launch = fast_launch(cfg, int(p.w.rows));
+    STAGE_TRY(launch.configure());
+    STAGE_TRY(append(body,&walk,&sort,launch.fn,launch.groups,launch.threads,
+                     walk_args,launch.bytes));
     STAGE_TRY(append(body,&update,&walk,(void*)update_population,blocks,128,args));
     if (p.w.rows <= kFastCheckThreads) {
       STAGE_TRY(append(body,&check,&update,(void*)fast_check_population,1,kFastCheckThreads,args));
@@ -418,7 +395,7 @@ ffi::Error stage_call(
       stream,
 #endif
       config,box,grid,data,n);
-  if (cfg.places!=n || cfg.n_edges<2 || cfg.n_edges>320)
+  if (cfg.places!=n || cfg.n_edges<2 || cfg.n_edges>fast_edge_limit(sites))
     return ffi::Error::InvalidArgument("Inconsistent fast stage grid metadata");
 #endif
 #ifdef __CUDACC__

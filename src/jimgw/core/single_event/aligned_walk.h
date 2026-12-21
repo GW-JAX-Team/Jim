@@ -25,10 +25,18 @@ inline int64_t walk_edges(WalkGrid grid) {
   const auto r = grid.dimensions()[0];
   return (r >= 98 && (r - 2) % 3 == 0 && grid.dimensions()[1] == 4) ? ((r - 2) / 3) : -1;
 }
+#ifdef __CUDACC__
+constexpr int kFastMaxSites = 3;
+#else
+constexpr int kFastMaxSites = 2;
+#endif
+constexpr int fast_edge_limit(int64_t sites) { return sites == 3 ? 1024 : 320; }
 inline bool valid_walk_data(WalkData data, int64_t places, int64_t nodes, bool banded) {
-  if (!banded || nodes != 10 || places < 32 || places > 320 || places % 32 != 0) return false;
+  const auto sites = data.dimensions()[0];
+  if (sites < 2 || sites > kFastMaxSites || !banded || nodes != 10 ||
+      places < 32 || places > fast_edge_limit(sites) || places % 32 != 0) return false;
   const auto rec = data.dimensions()[1];
-  return data.dimensions()[0] == 2 && data.dimensions()[2] == 4 &&
+  return data.dimensions()[2] == 4 &&
          (rec == 4 * places + 32 || rec == 12 * places + 10);
 }
 #else
@@ -606,31 +614,36 @@ inline FastConfigF32 load_fast_config(
   const int64_t rec=data.dimensions()[1];
   const bool window=rec==4*places+32;
   const int rows=window ? 32 : 10;
-  double cfg_h[70], box_h[24];
-  float meta_h[8], bounds[2][128];
+  const int sites = int(data.dimensions()[0]);
+  const int config_size = 44 + 13 * sites;
+  double cfg_h[44 + 13 * kFastMaxSites], box_h[24];
+  float meta_h[8], bounds[kFastMaxSites][128];
 #ifdef __CUDACC__
   auto copy=[&](void* to,const void* from,size_t bytes) {
     return cudaMemcpyAsync(to,from,bytes,cudaMemcpyDeviceToHost,stream)==cudaSuccess;
   };
-  bool ok=copy(cfg_h,config.typed_data(),sizeof(cfg_h)) &&
+  bool ok=copy(cfg_h,config.typed_data(),config_size * sizeof(double)) &&
           copy(box_h,box.typed_data(),sizeof(box_h)) &&
           copy(meta_h,grid.typed_data()+12*places,sizeof(meta_h));
-  for (int d=0;d<2 && ok;++d)
+  for (int d=0;d<sites && ok;++d)
     ok=copy(bounds[d],data.typed_data()+4*((d+1)*rec-rows),4*rows*sizeof(float));
   if (cudaStreamSynchronize(stream)!=cudaSuccess || !ok) return {};
 #else
-  std::copy_n(config.typed_data(),70,cfg_h);
+  std::copy_n(config.typed_data(),config_size,cfg_h);
   std::copy_n(box.typed_data(),24,box_h);
   std::copy_n(grid.typed_data()+12*places,8,meta_h);
-  for (int d=0;d<2;++d)
+  for (int d=0;d<sites;++d)
     std::copy_n(data.typed_data()+4*((d+1)*rec-rows),4*rows,bounds[d]);
 #endif
   auto index=[](float v,int limit) {
     return v>=0 && v<=limit && v==float(int(v));
   };
   if (meta_h[3]!=float(window) || !index(meta_h[4],1) ||
-      !index(meta_h[5],320) || meta_h[5]<2 || (window && places<=64)) return {};
-  for (const auto& det:bounds) {
+      !index(meta_h[5],places) || meta_h[5]<2 || meta_h[5]<=places-32 ||
+      (window && places<=64) || meta_h[7]!=(sites==3 ? 3.0f : 0.0f) ||
+      (sites==3 && (meta_h[4]!=0 || !std::isfinite(meta_h[6])))) return {};
+  for (int d=0; d<sites; ++d) {
+    const auto& det=bounds[d];
     if (window)
       for (int lane=0;lane<32;++lane)
         if (!index(det[4*lane],4)) return {};
@@ -641,7 +654,7 @@ inline FastConfigF32 load_fast_config(
         return {};
     }
   }
-  return build_fast_config(cfg_h, box_h, static_cast<int>(meta_h[5]), meta_h);
+  return build_fast_config(cfg_h, box_h, static_cast<int>(meta_h[5]), meta_h, sites);
 }
 #endif
 
@@ -687,33 +700,22 @@ ffi::Error walk_call(
   if (w.speculative) return ffi::Error::InvalidArgument("Lookahead needs grouped CUDA");
 #endif
 #ifdef JIM_FAST_WALKS
-  const FastConfigF32 cfg=load_fast_config(
+  FastConfigF32 cfg=load_fast_config(
 #ifdef __CUDACC__
       stream,
 #endif
       config,box,grid,data,n);
-  if (cfg.places!=n || cfg.n_edges<2 || cfg.n_edges>320)
+  if (cfg.places!=n || cfg.n_edges<2 || cfg.n_edges>fast_edge_limit(sites))
     return ffi::Error::InvalidArgument("Inconsistent fast walk grid metadata");
 #ifdef __CUDACC__
-  const bool win=cfg.use_window!=0, sh=cfg.shared_basis!=0;
-  if (win) {
-    const size_t smem=fast_group_bytes<3>(cfg.places,true,sh);
-    const auto rc=cudaFuncSetAttribute(fast_constrained_walk<3,true,0>,cudaFuncAttributeMaxDynamicSharedMemorySize,int(smem));
-    if (rc!=cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(rc));
-    fast_constrained_walk<3,true,0><<<FastGroup<3>::blocks(rows),FastGroup<3>::kThreads,smem,stream>>>(w,cfg);
-  } else if (cfg.epl==2) {
-    const size_t smem=fast_group_bytes<5>(cfg.places,false,sh);
-    const auto rc=cudaFuncSetAttribute(fast_constrained_walk<5,false,2>,cudaFuncAttributeMaxDynamicSharedMemorySize,int(smem));
-    if (rc!=cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(rc));
-    fast_constrained_walk<5,false,2><<<FastGroup<5>::blocks(rows),FastGroup<5>::kThreads,smem,stream>>>(w,cfg);
-  } else {
-    const size_t smem=fast_group_bytes<5>(cfg.places,false,sh);
-    const auto rc=cudaFuncSetAttribute(fast_constrained_walk<5,false,0>,cudaFuncAttributeMaxDynamicSharedMemorySize,int(smem));
-    if (rc!=cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(rc));
-    fast_constrained_walk<5,false,0><<<FastGroup<5>::blocks(rows),FastGroup<5>::kThreads,smem,stream>>>(w,cfg);
+  const auto launch = fast_launch(cfg, int(rows));
+  auto status = launch.configure();
+  if (status == cudaSuccess) {
+    void* args[] = {&w, &cfg};
+    status = cudaLaunchKernel(launch.fn, launch.groups, launch.threads, args,
+                              launch.bytes, stream);
   }
-  const auto status=cudaGetLastError();
-  if (status!=cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+  if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
 #else
   const FastCpuTables tab=build_fast_cpu_tables(cfg,grid.typed_data(),data.typed_data(),sigma.typed_data());
 #ifdef _OPENMP

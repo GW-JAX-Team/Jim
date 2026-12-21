@@ -551,10 +551,15 @@ def _fast_pack(grid, fast_meta, settings):
     """Build coalesced float4 edge/bin/B-spline tables for the fast fp32 walk."""
     from scipy.interpolate import BSpline
 
+    det_names = settings["detectors"]
+    sites = len(det_names)
+    if sites not in (2, 3) or len(set(det_names)) != sites:
+        raise ValueError("Fast walk requires two or three distinct detectors")
     f = np.asarray(grid, dtype=np.float64)
-    n = len(f)
+    n = f.size
     if (
-        not 2 <= n <= 320
+        f.ndim != 1
+        or not 2 <= n <= (1024 if sites == 3 else 320)
         or not np.isfinite(f).all()
         or f[0] <= 0
         or np.any(np.diff(f) <= 0)
@@ -569,6 +574,15 @@ def _fast_pack(grid, fast_meta, settings):
     face_amp = np.asarray(face_amp, dtype=np.float64)
     face_phase = np.asarray(face_phase, dtype=np.float64)
     arrivals = np.asarray(arrivals, dtype=np.float64)
+    if (
+        face_amp.shape != (n,)
+        or face_phase.shape != (n,)
+        or arrivals.shape != (sites,)
+        or np.shape(bins_ab_list) != (sites, nb, 4)
+        or np.shape(bins_uv_list) != (sites, nb, 3)
+        or np.shape(log_f_eff_list) != (sites, nb)
+    ):
+        raise ValueError("Inconsistent fast detector tables")
 
     # Coalesced edge records: 3 * places float4 + 2 meta float4 rows.
     # place = 32 * (e % epl) + (e // epl).
@@ -602,9 +616,6 @@ def _fast_pack(grid, fast_meta, settings):
     # Evaluate the 10 clamped cubic B-splines at each bin's power-weighted log-frequency.
     knots = np.r_[np.zeros(4), np.arange(2, 8, dtype=float), np.full(4, 9.0)]
     spline_eval = BSpline(knots, np.eye(10), 3)
-    det_names = settings["detectors"]
-    if len(det_names) != 2:
-        raise ValueError("Fast walk requires two detectors")
 
     site_first = []
     site_weights = []
@@ -632,7 +643,8 @@ def _fast_pack(grid, fast_meta, settings):
         site_weights.append(w4)
 
     shared_basis = bool(
-        np.array_equal(site_first[0], site_first[1])
+        sites == 2
+        and np.array_equal(site_first[0], site_first[1])
         and np.array_equal(site_weights[0], site_weights[1])
     )
     use_window = epl > 2
@@ -647,10 +659,10 @@ def _fast_pack(grid, fast_meta, settings):
                     break
 
     site_rec = (4 * places + 32) if use_window else (12 * places + 10)
-    data_out = np.zeros((2, site_rec, 4), dtype=np.float32)
+    data_out = np.zeros((sites, site_rec, 4), dtype=np.float32)
     b_idx = np.arange(nb)
     bp_idx = 32 * (b_idx % epl) + (b_idx // epl)
-    for d in range(2):
+    for d in range(sites):
         ab = np.asarray(bins_ab_list[d], dtype=np.float32)
         uv = np.asarray(bins_uv_list[d], dtype=np.float32)
         data_out[d, bp_idx, :] = ab
@@ -711,6 +723,9 @@ def _fast_pack(grid, fast_meta, settings):
         1.0 if use_window else 0.0,
     ]
     meta[1] = [1.0 if shared_basis else 0.0, float(n), 0.0, 0.0]
+    if sites == 3:
+        # The two reserved words remain zero for existing two-site packs.
+        meta[1, 2:] = [t_rel[2], sites]
     grid_out = np.concatenate([ea, eb, ec, meta], axis=0)
     if not np.isfinite(grid_out).all() or not np.isfinite(data_out).all():
         raise ValueError("Nonfinite fast walk tables")
@@ -937,6 +952,8 @@ def prepare_walk(
     if fast:
         if fast_meta is None:
             raise ValueError("Fast walk requires per-bin fast_meta from binning")
+        if "_cpu_" in target and len(settings["detectors"]) != 2:
+            raise ValueError("Fast CPU walk requires two detectors")
         grid_f32, data_f32 = _fast_pack(grid, fast_meta, settings)
         sigma_f32 = jnp.asarray(metadata, dtype=jnp.float32)
         return Walk(

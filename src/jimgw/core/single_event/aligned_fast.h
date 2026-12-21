@@ -34,11 +34,12 @@ struct FastConfigF32 {
   float omega_earth;
   float box_log_vol;
   float f_ref, df;
-  float t_fid[2];
+  int sites;
+  float t_fid[kFastMaxSites];
   float f_max;
   int n_edges, epl, places;
   int use_window, shared_basis;
-  FastDetectorF32 det[2];
+  FastDetectorF32 det[kFastMaxSites];
 };
 
 struct FastPointF32 {
@@ -151,7 +152,7 @@ LOCAL FastPointF32 fast_chart_point(const Walk& w,const float* u) {
   double c[11], x[11];
   fast_coordinates(w,u,c);
   const double span=chart_intrinsic(c,w.config,x);
-  chart_response(c,w.config,2,x,span,false,false);
+  chart_response(c,w.config,w.sites,x,span,false,false);
   FastPointF32 out{};
   out.inside=density_finite(x[10]);
   out.log_prior=float(x[10]);
@@ -337,16 +338,21 @@ __device__ __forceinline__ float fast_warp_sum(float x) {
   return x;
 }
 
-__device__ __forceinline__ float fast_quad_sum(float x) {
-  x += __shfl_xor_sync(0xffffffffu, x, 1, 4);
-  return x + __shfl_xor_sync(0xffffffffu, x, 2, 4);
+// Keep each walker inside a power-of-two shuffle group. With three
+// detectors the last two lanes contribute zeros and no veto.
+template <int Width>
+__device__ __forceinline__ float fast_block_sum(float x) {
+#pragma unroll
+  for (int delta = 1; delta < Width; delta *= 2)
+    x += __shfl_xor_sync(0xffffffffu, x, delta, Width);
+  return x;
 }
 
 // -----------------------------------------------------------------------------
 // Fast staged group state in shared memory.
 // -----------------------------------------------------------------------------
 
-template <int W>
+template <int W, int Sites>
 struct FastGroup {
   static_assert(W == 3 || W == 5);
   static constexpr int kThreads = 32 * (W + 1);
@@ -356,10 +362,10 @@ struct FastGroup {
   ripple_fast::AmpWaveF32 amp[W];
   ripple_fast::MassPowersF32 mp[W];
   FastPointF32 pt[W];
-  FastResponseF32 resp[W][2];
+  FastResponseF32 resp[W][Sites];
   float4 sums[W];
-  float4 factor[W][2];
-  float4 local[W][2][kFastNodes][2];
+  float4 factor[W][Sites];
+  float4 local[W][Sites][kFastNodes][2];
   float x[W][10], lx[W];
   float cand[W][10];
   int has[W], move_of[W], done[W], ready[W], finished[W], accepted[W];
@@ -494,8 +500,8 @@ __device__ __forceinline__ void fast_local_sums(const float4* weights_base, cons
 }
 
 // Fast-forward through queued draws until an in-cube candidate or step limit.
-template <int W>
-__device__ __forceinline__ void fast_propose(FastGroup<W>& g, int n_steps, bool live, int w) {
+template <int W, int Sites>
+__device__ __forceinline__ void fast_propose(FastGroup<W, Sites>& g, int n_steps, bool live, int w) {
   g.has[w] = 0;
   int s = g.done[w];
   const int ready = g.ready[w];
@@ -511,8 +517,8 @@ __device__ __forceinline__ void fast_propose(FastGroup<W>& g, int n_steps, bool 
   g.finished[w] = (!live || s >= n_steps) ? 1 : 0;
 }
 
-template <int W>
-__device__ __forceinline__ void fast_draw_moves(FastGroup<W>& g, const Walk& walk, int& made,
+template <int W, int Sites>
+__device__ __forceinline__ void fast_draw_moves(FastGroup<W, Sites>& g, const Walk& walk, int& made,
                                                 int done, bool on, int w, int k, int64_t row) {
   constexpr int per = 32 / W;
   const int limit = min(int(walk.steps), done + kFastQueue);
@@ -521,8 +527,8 @@ __device__ __forceinline__ void fast_draw_moves(FastGroup<W>& g, const Walk& wal
   if (n > 0) made += n;
 }
 
-template <int W>
-__device__ __forceinline__ bool fast_any_walking(const FastGroup<W>& g) {
+template <int W, int Sites>
+__device__ __forceinline__ bool fast_any_walking(const FastGroup<W, Sites>& g) {
   int any = 0;
 #pragma unroll
   for (int w = 0; w < W; ++w) any |= !g.finished[w];
@@ -536,7 +542,7 @@ __host__ __device__ inline int fast_site_records(int places, bool windowed) {
   return windowed ? (4 * places + 32) : (12 * places + 10);
 }
 
-template <int W>
+template <int W, int Sites>
 __host__ __device__ inline size_t fast_slot_scratch_bytes(int places, bool windowed, bool shared) {
   if (windowed) {
     return size_t(places) * sizeof(float2) + size_t(32 * kFastWindow * 2) * sizeof(float4);
@@ -545,22 +551,22 @@ __host__ __device__ inline size_t fast_slot_scratch_bytes(int places, bool windo
   return size_t(places) * sizeof(float2) + size_t(at_once * places) * sizeof(float4);
 }
 
-template <int W>
+template <int W, int Sites>
 __host__ __device__ inline size_t fast_group_bytes(int places, bool windowed, bool shared) {
-  const size_t head = ((sizeof(FastGroup<W>) + 15) / 16) * 16;
-  return head + size_t(W) * fast_slot_scratch_bytes<W>(places, windowed, shared);
+  const size_t head = ((sizeof(FastGroup<W, Sites>) + 15) / 16) * 16;
+  return head + size_t(W) * fast_slot_scratch_bytes<W, Sites>(places, windowed, shared);
 }
 
 // -----------------------------------------------------------------------------
 // Main fast staged CUDA walk kernel.
 // -----------------------------------------------------------------------------
 
-template <int W, bool WINDOW_FORM, int EPL>
-__global__ void __launch_bounds__(FastGroup<W>::kThreads)
+template <int W, bool WINDOW_FORM, int EPL, int Sites>
+__global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
     fast_constrained_walk(Walk walk, FastConfigF32 cfg) {
   extern __shared__ float4 shared_mem[];
-  FastGroup<W>& g = *reinterpret_cast<FastGroup<W>*>(shared_mem);
-  const size_t head_vec4 = (sizeof(FastGroup<W>) + 15) / 16;
+  FastGroup<W, Sites>& g = *reinterpret_cast<FastGroup<W, Sites>*>(shared_mem);
+  const size_t head_vec4 = (sizeof(FastGroup<W, Sites>) + 15) / 16;
   float* scratch_base = reinterpret_cast<float*>(shared_mem + head_vec4);
 
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -570,9 +576,11 @@ __global__ void __launch_bounds__(FastGroup<W>::kThreads)
   const int64_t srow = first_row + sw;
   const bool slive = srow < walk.rows;
 
-  // Solve warp uses 4 adjacent lanes per walker (2 detectors x amp/phase).
-  const bool walker_leader = (warp == 0) && ((lane & 3) == 0) && (lane < 4 * W);
-  const int lw = lane >> 2;
+  constexpr int blocks = 2 * Sites;
+  constexpr int width = Sites == 3 ? 8 : 4;
+  static_assert((Sites == 2 || Sites == 3) && width * W <= 32);
+  const int lw = lane / width;
+  const bool walker_leader = warp == 0 && lane % width == 0 && lw < W;
   const int64_t lrow = first_row + lw;
   const bool llive = walker_leader && (lrow < walk.rows);
 
@@ -584,8 +592,8 @@ __global__ void __launch_bounds__(FastGroup<W>::kThreads)
   const float4* data_all = reinterpret_cast<const float4*>(walk.data);
   const float* prior_all = reinterpret_cast<const float*>(walk.sigma);
   const int site_stride = fast_site_records(cfg.places, WINDOW_FORM);
-  const int at_once = (!WINDOW_FORM && cfg.shared_basis) ? 2 : 1;
-  const size_t slot_floats = fast_slot_scratch_bytes<W>(cfg.places, WINDOW_FORM, cfg.shared_basis) / 4;
+  const int at_once = (Sites == 2 && !WINDOW_FORM && cfg.shared_basis) ? 2 : 1;
+  const size_t slot_floats = fast_slot_scratch_bytes<W, Sites>(cfg.places, WINDOW_FORM, cfg.shared_basis) / 4;
   const float lstar = walk.pool ? walk.pool[11 * walk.rows - 1] : *walk.cut;
 
   int made = 0;
@@ -648,8 +656,9 @@ __global__ void __launch_bounds__(FastGroup<W>::kThreads)
         const float dec=cfg.tidal ? cfg.fixed_dec : float(x[9]);
         const float psi=float(x[6]), t_c=float(x[7]);
         const float gmst_t = cfg.gmst + cfg.omega_earth * t_c;
-        g.resp[lane][0] = fast_det_response(cfg.det[0], ra, dec, psi, gmst_t);
-        g.resp[lane][1] = fast_det_response(cfg.det[1], ra, dec, psi, gmst_t);
+#pragma unroll
+        for (int d = 0; d < Sites; ++d)
+          g.resp[lane][d] = fast_det_response(cfg.det[d], ra, dec, psi, gmst_t);
       }
     }
     __syncthreads();
@@ -690,7 +699,7 @@ __global__ void __launch_bounds__(FastGroup<W>::kThreads)
           const float ci = cosf(x.p[5]), plus_f = 0.5f * (1.0f + ci * ci);
           float z_re = 0.0f, z_im = 0.0f, h_tot = 0.0f;
 
-          for (int d = 0; d < 2; ++d) {
+          for (int d = 0; d < Sites; ++d) {
             const FastResponseF32 r = g.resp[slot][d];
             const float dt = (x.p[7] + r.delay) - cfg.t_fid[d];
             const float f_re = r.f_plus * plus_f * inv_d;
@@ -783,15 +792,15 @@ __global__ void __launch_bounds__(FastGroup<W>::kThreads)
     // Stage 3 (warp 0): Banded calibration solve + fused accept & propose.
     // -------------------------------------------------------------------------
     if (warp == 0) {
-      const int slot = lane >> 2, blk = lane & 3;
+      const int slot = lw, blk = lane % width;
       const bool mine = (slot < W) && (g.has[slot] != 0);
-      const float4 z = g.sums[mine ? slot : 0];
-      const bool active = mine && (z.w != 0.0f);
+      const float4 z = mine ? g.sums[slot] : make_float4(0, 0, 0, 0);
+      const bool active = mine && blk < blocks && (z.w != 0.0f);
       const float az = active ? sqrtf(z.x * z.x + z.y * z.y) : 1.0f;
       const float r = active ? fast_i1_over_i0(az) : 0.0f;
       const float u_re = active && az > 0.0f ? (z.x / az) : 1.0f;
       const float u_im = active && az > 0.0f ? (z.y / az) : 0.0f;
-      const float* prior_blk = prior_all + blk * 100;
+      const float* prior_blk = prior_all + (blk < blocks ? blk * 100 : 0);
       float xg[kFastNodes], xv[kFastNodes], xw[kFastNodes];
       FastBlockSums bs = {0, 0, 0, 0, 0, 0, 0, 0, true};
       if (active) {
@@ -800,17 +809,18 @@ __global__ void __launch_bounds__(FastGroup<W>::kThreads)
                              f.z, xg, xv, xw);
       }
       const unsigned pos_mask = __ballot_sync(0xffffffffu, active && bs.positive);
-      const bool all_pos = ((pos_mask >> (4 * slot)) & 15u) == 15u;
-      const float uvv = fast_quad_sum(bs.uvv);
-      const float uvw = fast_quad_sum(bs.uvw);
-      const float uwv = fast_quad_sum(bs.uwv);
-      const float uww = fast_quad_sum(bs.uww);
-      const float uvg = fast_quad_sum(bs.uvg);
-      const float uwg = fast_quad_sum(bs.uwg);
-      const float gg = fast_quad_sum(bs.gg);
-      const float log_diag = fast_quad_sum(bs.log_diag);
-      // Sum -logdet(mapping) across the 4 blocks (stored at prior_blk[9]).
-      const float neg_log_map = fast_quad_sum(active ? -prior_blk[9] : 0.0f);
+      constexpr unsigned required = (1u << blocks) - 1;
+      const bool all_pos = ((pos_mask >> (width * slot)) & required) == required;
+      const float uvv = fast_block_sum<width>(bs.uvv);
+      const float uvw = fast_block_sum<width>(bs.uvw);
+      const float uwv = fast_block_sum<width>(bs.uwv);
+      const float uww = fast_block_sum<width>(bs.uww);
+      const float uvg = fast_block_sum<width>(bs.uvg);
+      const float uwg = fast_block_sum<width>(bs.uwg);
+      const float gg = fast_block_sum<width>(bs.gg);
+      const float log_diag = fast_block_sum<width>(bs.log_diag);
+      // Sum -logdet(mapping) across the active blocks (stored at prior_blk[9]).
+      const float neg_log_map = fast_block_sum<width>(active ? -prior_blk[9] : 0.0f);
 
       const float c0 = az > 0.0f ? (r / az) : 0.5f;
       const float c1 = 1.0f - c0 - r * r;
@@ -822,9 +832,10 @@ __global__ void __launch_bounds__(FastGroup<W>::kThreads)
       const float y1 = (k00 * r1 - k10 * r0) / det_k;
       const bool ok_det = all_pos && (det_k > 0.0f) && (k00 + k11 > 0.0f);
 
-      float worst = (active && ok_det) ? fast_band_worst(prior_blk, xg, xv, xw, y0, y1) : INFINITY;
-      worst = fmaxf(worst, __shfl_xor_sync(0xffffffffu, worst, 1, 4));
-      worst = fmaxf(worst, __shfl_xor_sync(0xffffffffu, worst, 2, 4));
+      float worst = (active && ok_det) ? fast_band_worst(prior_blk, xg, xv, xw, y0, y1) : 0.0f;
+#pragma unroll
+      for (int delta = 1; delta < width; delta *= 2)
+        worst = fmaxf(worst, __shfl_xor_sync(0xffffffffu, worst, delta, width));
 
       if (walker_leader) {
         if (mine) {
@@ -865,10 +876,41 @@ __global__ void __launch_bounds__(FastGroup<W>::kThreads)
   }
 }
 
+// Initialization, individual walks and the stage graph share one launch plan.
+struct FastLaunch {
+  void* fn;
+  int groups, threads;
+  unsigned bytes;
+
+  cudaError_t configure() const {
+    return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes));
+  }
+};
+
+template <int W, bool Window, int EPL, int Sites>
+inline FastLaunch fast_plan(const FastConfigF32& cfg, int rows) {
+  using Group = FastGroup<W, Sites>;
+  return {reinterpret_cast<void*>(fast_constrained_walk<W, Window, EPL, Sites>),
+          Group::blocks(rows), Group::kThreads,
+          unsigned(fast_group_bytes<W, Sites>(cfg.places, Window, cfg.shared_basis))};
+}
+
+inline FastLaunch fast_launch(const FastConfigF32& cfg, int rows) {
+  if (cfg.sites == 3) {
+    // Three walker warps plus a service warp. Each walker processes all
+    // detectors, reusing its spline scratch after each detector.
+    if (cfg.use_window) return fast_plan<3, true, 0, 3>(cfg, rows);
+    return fast_plan<3, false, 0, 3>(cfg, rows);
+  }
+  if (cfg.use_window) return fast_plan<3, true, 0, 2>(cfg, rows);
+  if (cfg.epl == 2) return fast_plan<5, false, 2, 2>(cfg, rows);
+  return fast_plan<5, false, 0, 2>(cfg, rows);
+}
+
 #endif  // __CUDACC__
 
 inline FastConfigF32 build_fast_config(const double* config, const double* box, int n_edges,
-                                       const float* grid_meta) {
+                                       const float* grid_meta, int sites) {
   FastConfigF32 cfg{};
   cfg.tidal = config[22] != 0.0 ? 1 : 0;
   cfg.fixed_ra = static_cast<float>(config[23]);
@@ -878,7 +920,8 @@ inline FastConfigF32 build_fast_config(const double* config, const double* box, 
   if (gmst_mod < 0.0) gmst_mod += kTwoPiD;
   cfg.gmst = static_cast<float>(gmst_mod);
   cfg.omega_earth = static_cast<float>(config[43]);
-  for (int d = 0; d < 2; ++d) {
+  cfg.sites = sites;
+  for (int d = 0; d < sites; ++d) {
     const double* src = config + 44 + 13 * d;
     for (int i = 0; i < 9; ++i) cfg.det[d].tensor[i] = static_cast<float>(src[1 + i]);
     for (int i = 0; i < 3; ++i) cfg.det[d].vertex_c[i] = static_cast<float>(src[10 + i]);
@@ -892,6 +935,9 @@ inline FastConfigF32 build_fast_config(const double* config, const double* box, 
   cfg.f_max = grid_meta[0];
   cfg.t_fid[0] = grid_meta[1];
   cfg.t_fid[1] = grid_meta[2];
+#ifdef __CUDACC__
+  if (sites == 3) cfg.t_fid[2] = grid_meta[6];
+#endif
   cfg.use_window = grid_meta[3] != 0.0f ? 1 : 0;
   cfg.shared_basis = grid_meta[4] != 0.0f ? 1 : 0;
   return cfg;

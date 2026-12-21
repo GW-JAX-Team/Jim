@@ -454,8 +454,8 @@ All fields are optional; when omitted, defaults are chosen adaptively based on t
 
 ## `[sampler]`
 
-The `type` field selects the backend.
-Each backend has its own set of tuning parameters.
+The `type` field selects the sampler.
+For Lightning, start with an [aligned-spin profile](#fast-aligned-analyses) and select CPU or CUDA with `backend`.
 
 ### Sampler comparison
 
@@ -466,6 +466,7 @@ Each backend has its own set of tuning parameters.
 | `blackjax-nss` | Nested slice sampling | Yes |
 | `blackjax-swig` | Nested Slice within Gibbs with waveform caching | Yes |
 | `blackjax-ns-aw` | Nested sampling (acceptance-walk) | Yes |
+| `lightning` | Staged nested sampling with dense reweighting for aligned spins | Yes |
 
 ### `type = "flowmc"`
 

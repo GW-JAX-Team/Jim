@@ -313,18 +313,89 @@ def kernel(
     return jax.jit(run)
 
 
-def integrate(levels, live_counts, log_volume, rng):
-    """Use expected log shrinkage for the evidence and Beta draws for its spread."""
+_HISTORIES = 200
+_HISTORY_BATCH = 10
+_HISTORY_BLOCK = 8192
+
+
+@jax.jit
+def _history_step(state, levels, counts, draws):
+    """Combine the integral over one block with the preceding volume and integral."""
+    log_volume, log_integral = state
+    loss = draws / counts
+    spent = jnp.cumsum(loss, axis=1)
+    terms = levels + jnp.log(-jnp.expm1(-loss)) + loss - spent
+    contribution = log_volume + jax.scipy.special.logsumexp(terms, axis=1)
+    return log_volume - spent[:, -1], jnp.logaddexp(log_integral, contribution)
+
+
+def _device_histories(levels, live_counts, rng, device):
+    """Reduce simulated histories in fp64 using the same row-major draws as NumPy."""
+    n = len(levels)
+    # Keep one compiled shape across stages. Zero loss gives padded rows no
+    # probability mass and leaves the remaining volume unchanged.
+    blocks = []
+    for start in range(0, n, _HISTORY_BLOCK):
+        cols = slice(start, min(start + _HISTORY_BLOCK, n))
+        pad = _HISTORY_BLOCK - (cols.stop - start)
+        levels_block = np.pad(levels[cols], (0, pad))
+        counts_block = np.pad(live_counts[cols], (0, pad), constant_values=1)
+        blocks.append((cols, pad, jax.device_put((levels_block, counts_block), device)))
+
+    initial = jax.device_put(
+        (np.zeros(_HISTORY_BATCH), np.full(_HISTORY_BATCH, -np.inf)), device
+    )
+    histories = []
+    for _ in range(_HISTORIES // _HISTORY_BATCH):
+        draws = rng.standard_exponential((_HISTORY_BATCH, n))
+        state = initial
+        for cols, pad, (values, counts) in blocks:
+            chunk = draws[:, cols]
+            if pad:
+                chunk = np.pad(chunk, ((0, 0), (0, pad)))
+            state = _history_step(state, values, counts, jax.device_put(chunk, device))
+        # Synchronize once per batch so pending transfers cannot accumulate.
+        histories.append(np.asarray(state[1]))
+    return np.concatenate(histories)
+
+
+def integrate(levels, live_counts, log_volume, rng, *, device=None):
+    """Integrate expected shrinkage and simulate the evidence uncertainty.
+
+    Set device to run the simulated shrinkage histories on that JAX device
+    in double precision. Weights and the point estimate always use NumPy.
+    """
+
+    levels = np.asarray(levels)
+    live_counts = np.asarray(live_counts)
+    if (
+        levels.ndim != 1
+        or not levels.size
+        or levels.shape != live_counts.shape
+        or not np.isfinite(live_counts).all()
+        or not (live_counts > 0).all()
+        or not np.isfinite(levels).any()
+        or np.isnan(levels).any()
+        or np.isposinf(levels).any()
+    ):
+        raise ValueError("Expected valid levels and live counts of equal length")
+    if device is not None and not jax.config.x64_enabled:
+        raise ValueError("Enable JAX x64 for evidence histories")
 
     def terms(loss):
         return levels + np.log(-np.expm1(-loss)) + loss - np.cumsum(loss, axis=-1)
 
     log_weights = terms(1.0 / live_counts)
     norm = logsumexp(log_weights)
-    simulations = []
-    for _ in range(20):
-        losses = rng.standard_exponential((10, len(levels))) / live_counts
-        simulations.extend(logsumexp(terms(losses), axis=1))
+    if device is None:
+        simulations = []
+        for _ in range(_HISTORIES // _HISTORY_BATCH):
+            losses = (
+                rng.standard_exponential((_HISTORY_BATCH, len(levels))) / live_counts
+            )
+            simulations.extend(logsumexp(terms(losses), axis=1))
+    else:
+        simulations = _device_histories(levels, live_counts, rng, device)
     return (
         np.exp(log_weights - norm),
         float(norm + log_volume),
@@ -332,7 +403,9 @@ def integrate(levels, live_counts, log_volume, rng):
     )
 
 
-def summarize(state, lo, width, counts, *, hits, trials, rng, paired, whole_stage):
+def summarize(
+    state, lo, width, counts, *, hits, trials, rng, paired, whole_stage, device=None
+):
     """Integrate ordered dead and terminal live rows with their prior volumes."""
     n_live = len(state.levels)
     max_iter, n_delete = state.history.shape[:2]
@@ -354,7 +427,7 @@ def summarize(state, lo, width, counts, *, hits, trials, rng, paired, whole_stag
     fraction = hits / trials
     log_volume = math.log(fraction) + np.log(width.astype(float)).sum()
     weights, log_z, spread = integrate(
-        saved[:, -1].astype(float), sizes, log_volume, rng
+        saved[:, -1].astype(float), sizes, log_volume, rng, device=device
     )
     return Posterior(
         lo + width * saved[:, :-1],

@@ -452,6 +452,16 @@ It constructs both signals in memory and checks the initial scores against a sep
 The fast path builds compact bin summaries and the calibration prior directly for each stage.
 The general calibration moments remain available for other walks and diagnostics.
 
+After each fast CUDA stage, Lightning estimates uncertainty in the log evidence from 200 simulated prior-volume histories.
+NumPy generates the same random draws in groups of ten on both backends.
+With JAX double precision enabled, the CUDA path accumulates their contributions on the sampling device in blocks of 8,192 rows.
+A short final block is padded with zero shrinkage, so its padding adds no probability mass.
+The first call can compile this reduction and later stages can reuse it even with different row counts.
+CPU runs keep the host reduction.
+Both paths compute the evidence point estimate and posterior weights on the host and include the uncertainty in the initial support fraction.
+The simulated uncertainty can differ slightly through floating-point summation order.
+This work is part of inference and is separate from the final dense reweighting.
+
 To reuse native libraries across Python processes, import `NativeCache` from `jimgw.core.single_event.native_cache` and pass `cache=NativeCache()` to `fused.compile_native`.
 The Python function builds from source by default.
 The [native CLI](cli.md#reuse-the-native-library) enables library reuse automatically.

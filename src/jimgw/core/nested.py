@@ -329,6 +329,13 @@ def sample(
         counts,
         scales.astype(dtype),
     )
+    device = None
+    if (
+        fast_walk is not None
+        and jax.config.x64_enabled
+        and state.history.device.platform == "gpu"
+    ):
+        device = state.history.device
     return engine.summarize(
         state,
         lo,
@@ -339,4 +346,5 @@ def sample(
         rng=np.random.default_rng(seed + 1),
         paired=paired,
         whole_stage=whole_stage,
+        device=device,
     )

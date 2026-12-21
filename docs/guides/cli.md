@@ -13,10 +13,125 @@ jim-run [CONFIG] [OPTIONS]
 | --- | --- |
 | `CONFIG` | Path to the TOML config file |
 | `--init PATH` | Write a GW150914-style template config to `PATH` and exit |
+| `--profile NAME` | Select a template with `--init` |
+| `--check` | Validate settings and aligned local files without sampling |
 | `--verbose`, `-v` | Enable DEBUG-level logging |
 | `--help` | Show usage and exit |
 
 ---
+
+## Fast aligned analyses
+
+Use the aligned sampler for a template search, pilot runs, dense refits, a final nested sampling run and dense reweighting in one command.
+The standard sampler configurations remain available.
+
+### Start with open data
+
+Install Jim with a ripple version providing the native aligned waveforms.
+From a Jim checkout with the paired ripple checkout beside it, use a fresh environment.
+
+```bash
+python -m pip install -e ../ripple -e .
+jim-run --init gw150914.toml --profile aligned-gwosc
+jim-run gw150914.toml --check
+jim-run gw150914.toml
+```
+
+This example uses H1 and L1 on the CPU and needs a C++ compiler, with OpenMP on Linux.
+The check validates the settings offline.
+The run downloads GWOSC strain and estimates the noise spectra using the preceding data.
+The template sets `calibration = "identity"` and treats the strain calibration as exact.
+This example uses different data conditioning and calibration assumptions from an analysis with external calibration products.
+
+### Use conditioned data
+
+Choose the template for your source, then edit the file before running.
+The black hole template uses two detectors and IMRPhenomD.
+The neutron star template uses three detectors, fixed sky position and IMRPhenomD_NRTidalv2.
+
+```bash
+jim-run --init bbh.toml --profile aligned-bbh
+jim-run --init bns.toml --profile aligned-bns
+```
+
+Set `data.path` to an NPZ file, `data.start_time` to the actual GPS time of its first sample and `data.trigger_time` to the GPS trigger time.
+Both input and output paths in aligned configurations are relative to the TOML file.
+Use the Fourier transform relative to the segment start and multiply by the sample spacing.
+Supply a common band with exactly the following arrays, repeating the H1 entries for every site in `data.detectors`.
+
+| NPZ key | Contents |
+| --- | --- |
+| `grid` | Positive, uniform, increasing float64 frequencies in $\\mathrm{Hz}$ |
+| `H1_strain` | Complex128 strain on the grid |
+| `H1_psd` | Positive float64 one-sided strain PSD on the grid, with optional positive infinity in a low-frequency prefix |
+| `H1_f` | Ten logarithmically spaced calibration frequencies in $\\mathrm{Hz}$ |
+| `H1_mu_A`, `H1_sigma_A` | Ten fractional amplitude means and standard deviations |
+| `H1_mu_phi`, `H1_sigma_phi` | Ten phase means and standard deviations in radians |
+
+For example, write the arrays from your conditioning code with NumPy.
+
+```python
+import numpy as np
+
+arrays = {"grid": frequencies}
+for name in detectors:
+    arrays[f"{name}_strain"] = strain[name]
+    arrays[f"{name}_psd"] = psd[name]
+    for key in ("f", "mu_A", "sigma_A", "mu_phi", "sigma_phi"):
+        arrays[f"{name}_{key}"] = calibration[name][key]
+np.savez("GW150914.npz", **arrays)
+```
+
+Run the input check on any machine.
+It opens the file and checks the network, grid, calibration arrays, PSD masks and timing.
+It does not compile a kernel or test GPU availability.
+
+```bash
+jim-run bbh.toml --check
+jim-run bbh.toml
+```
+
+Set `sampler.backend = "cuda"` on a machine with a CUDA-enabled JAX installation and NVCC.
+Use CUDA for three detectors.
+The two-detector path also supports `"cpu"`.
+Select the JAX platform matching the backend if more than one is installed.
+See the [native kernel limits](likelihood.md#native-walk-and-stage-limits).
+
+### Choose the prior and schedule
+
+The aligned profiles use a distinct TOML schema selected by `sampler.type = "aligned"`.
+Set detector-frame chirp mass limits `M_c` in solar masses, minimum mass ratio `q_min`, maximum spin magnitude `a_max`, distance limits `d_L` in $\\mathrm{Mpc}$ and geocentric time offsets `t_c` in seconds from the trigger.
+The mass prior is uniform in component masses within the configured support.
+The distance density scales as the square of the luminosity distance.
+The tidal model also requires `ra` and `dec` in radians and the upper bound `lambda_max` on each tidal deformability.
+The black hole model samples the sky.
+The likelihood marginalizes over phase and calibration and uses a phase-only score when the local calibration expansion is invalid.
+
+Each of `sampler.pilot` and `sampler.final` takes `live`, `delete` and `steps`.
+The first two specify live points and replacements per batch, and the last sets the moves per replacement.
+Black hole runs use two pilots and tidal runs use one.
+The survivor count must be even and at least four.
+Choose `chunk_size` to divide both `delete` and `4 * live` in each stage.
+The templates use a stopping tolerance `dlogz = 0.1` and at most 1,000 batches per stage.
+
+### Read the result
+
+Choose a fresh `output.dir` for each run.
+Jim saves the input TOML, a `summary.json` with corrected natural log evidence relative to noise, its estimated uncertainty, ESS retention and timings, and a `posterior.npz` with distinct draws from the 5,000 dense correction picks.
+The sampling time sums the pilot and final executions.
+Analysis time includes setup, runtime compilation and correction, with the native build reported separately.
+
+```python
+import numpy as np
+
+with np.load("output/GW150914/posterior.npz", allow_pickle=False) as posterior:
+    names = posterior["parameters"].tolist()
+    mass = posterior["points"][:, names.index("M_c")]
+    print(np.average(mass, weights=posterior["weights"]))
+```
+
+The corrected weights already include the multiplicities in `count`.
+Keep the weights when plotting or computing posterior statistics.
 
 ## Top-level fields
 

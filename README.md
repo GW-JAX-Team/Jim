@@ -57,6 +57,8 @@ The fast CUDA walk supports networks of two or three detectors.
 The fast CPU walk supports two detectors.
 The optional native backend combines waveform evaluation, detector projection and likelihood evaluation with the sampling loop on CPU or CUDA.
 The standard Jim likelihood remains available.
+Use `jim-run --init gw150914.toml --profile aligned-gwosc` to create an open-data example.
+The [aligned CLI guide](docs/guides/cli.md#fast-aligned-analyses) covers local data, CPU and CUDA settings, and weighted posterior samples.
 
 Use the matching ripple checkout that provides `ripplegw.waveforms.cbc.aligned` and `ripplegw.waveforms.cbc.native`.
 With the two repositories checked out side by side, run `python -m pip install -e ../ripple -e .` from the Jim directory.

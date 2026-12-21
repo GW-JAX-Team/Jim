@@ -1,0 +1,404 @@
+"""Configuration and input checks for the opt-in aligned event pipeline."""
+
+import json
+import logging
+import math
+from collections.abc import Sequence
+from dataclasses import asdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import perf_counter
+from typing import Annotated, Literal
+from zipfile import BadZipFile
+
+import numpy as np
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, model_validator
+
+from jimgw.cli._config import GWOSCDataConfig
+
+logger = logging.getLogger(__name__)
+
+
+class _Section(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class _Band(_Section):
+    type: Literal["conditioned"]
+    path: Path
+    detectors: list[Literal["H1", "L1", "V1"]]
+    trigger_time: float = Field(gt=0, strict=True)
+    start_time: float = Field(gt=0, strict=True)
+
+
+class _OpenData(GWOSCDataConfig):
+    f_min: float = Field(gt=0, strict=True)
+    f_max: float = Field(gt=0, strict=True)
+    calibration: Literal["identity"]
+
+
+class _Waveform(_Section):
+    approximant: Literal["IMRPhenomD", "IMRPhenomD_NRTidalv2"]
+    f_ref: float = Field(gt=0, strict=True)
+
+
+class _Prior(_Section):
+    M_c: tuple[StrictFloat, StrictFloat]
+    q_min: float = Field(gt=0, lt=1, strict=True)
+    a_max: float = Field(gt=0, le=1, strict=True)
+    d_L: tuple[StrictFloat, StrictFloat]
+    t_c: tuple[StrictFloat, StrictFloat]
+    lambda_max: float | None = Field(default=None, gt=0, strict=True)
+    ra: float | None = Field(default=None, ge=0, lt=2 * math.pi, strict=True)
+    dec: float | None = Field(
+        default=None, ge=-math.pi / 2, le=math.pi / 2, strict=True
+    )
+
+
+class _Stage(_Section):
+    live: int = Field(strict=True, ge=5, lt=2**31)
+    delete: int = Field(strict=True, ge=1, le=65535)
+    steps: int = Field(strict=True, ge=1, le=2**24)
+
+    @model_validator(mode="after")
+    def _sizes(self):
+        survivors = self.live - self.delete
+        if survivors < 4 or survivors % 2:
+            raise ValueError("live - delete must be even and at least four")
+        if self.delete * self.steps >= 2**31:
+            raise ValueError("delete * steps exceeds the native stage limit")
+        return self
+
+
+class _Sampler(_Section):
+    type: Literal["aligned"]
+    backend: Literal["cpu", "cuda"]
+    pilot: _Stage
+    final: _Stage
+    dlogz: float = Field(default=0.1, gt=0, strict=True)
+    max_iter: int = Field(default=1000, gt=0, lt=2**31, strict=True)
+    chunk_size: int = Field(default=128, gt=0, strict=True)
+
+
+class _Output(_Section):
+    dir: Path
+
+
+class AlignedConfig(_Section):
+    """TOML settings for one aligned-spin analysis."""
+
+    seed: int = Field(strict=True, ge=0, lt=2**32 - 2000)
+    data: Annotated[_Band | _OpenData, Field(discriminator="type")]
+    waveform: _Waveform
+    prior: _Prior
+    sampler: _Sampler
+    output: _Output
+
+    @model_validator(mode="after")
+    def _consistent(self):
+        names = self.data.detectors
+        if len(names) not in (2, 3) or len(set(names)) != len(names):
+            raise ValueError("data.detectors must contain two or three distinct sites")
+        if self.sampler.pilot.live < 8:
+            raise ValueError(
+                "The pilot needs at least eight live points for dense refits"
+            )
+        if self.sampler.backend == "cpu" and len(names) != 2:
+            raise ValueError(
+                "The fast CPU sampler supports two detectors. Use backend = 'cuda' for three."
+            )
+        p = self.prior
+        for key, bounds in (("M_c", p.M_c), ("d_L", p.d_L), ("t_c", p.t_c)):
+            if not bounds[0] < bounds[1] or (key != "t_c" and bounds[0] <= 0):
+                raise ValueError(f"Invalid prior.{key} bounds")
+        tidal = self.waveform.approximant == "IMRPhenomD_NRTidalv2"
+        if any((value is not None) != tidal for value in (p.ra, p.dec, p.lambda_max)):
+            raise ValueError(
+                "Set prior.ra, dec and lambda_max together for IMRPhenomD_NRTidalv2 only"
+            )
+        if tidal and p.q_min > 0.9:
+            raise ValueError("The tidal search needs prior.q_min <= 0.9")
+        for stage in (self.sampler.pilot, self.sampler.final):
+            if (
+                stage.delete % self.sampler.chunk_size
+                or (4 * stage.live) % self.sampler.chunk_size
+            ):
+                raise ValueError(
+                    "sampler.chunk_size must divide delete and 4 * live in both stages"
+                )
+        if isinstance(self.data, _OpenData):
+            if (
+                self.data.f_min >= self.data.f_max
+                or self.data.psd_duration < self.data.duration
+            ):
+                raise ValueError("Require f_min < f_max and psd_duration >= duration")
+            self.check_epoch(
+                self.data.duration - self.data.post_trigger_duration, self.data.duration
+            )
+        return self
+
+    def check_epoch(self, offset: float, duration: float) -> None:
+        """Check that the requested time prior fits inside the data segment."""
+        lo, hi = self.prior.t_c
+        if not (0 < offset < duration and 0 <= offset + lo < offset + hi <= duration):
+            raise ValueError("Trigger and prior.t_c must lie inside the data segment")
+
+
+def _load_band(path: Path, names: Sequence[str]):
+    fields = ("f", "mu_A", "mu_phi", "sigma_A", "sigma_phi")
+    keys = {"grid"} | {f"{d}_{k}" for d in names for k in ("strain", "psd", *fields)}
+    try:
+        with np.load(path, allow_pickle=False) as archive:
+            diff = keys.symmetric_difference(archive.files)
+            if diff or len(archive.files) != len(keys):
+                raise ValueError(
+                    f"Check missing, extra or duplicate arrays: {sorted(diff)}"
+                )
+            return (
+                archive["grid"],
+                {d: archive[f"{d}_strain"] for d in names},
+                {d: archive[f"{d}_psd"] for d in names},
+                {d: {k: archive[f"{d}_{k}"] for k in fields} for d in names},
+            )
+    except (OSError, ValueError, BadZipFile, TypeError, EOFError) as exc:
+        raise ValueError(f"Cannot read conditioned data from {path}: {exc}") from exc
+
+
+def _open_data(cfg: _OpenData):
+    from jimgw.cli._data import build_data
+
+    detectors = build_data(cfg, cfg.f_min, cfg.f_max)
+    start = detectors[0].data.start_time
+    f = np.asarray(detectors[0].data.frequencies)
+    if f[-1] < cfg.f_max:
+        raise ValueError("data.f_max exceeds the available frequency range")
+    mask = (f >= cfg.f_min) & (f <= cfg.f_max)
+    strain, psd, cal = {}, {}, {}
+    for det in detectors:
+        if det.data.start_time != start or not np.array_equal(f, det.data.frequencies):
+            raise ValueError(f"Inconsistent GWOSC epoch or frequencies for {det.name}")
+        strain[det.name] = np.asarray(det.data.fd)[mask]
+        psd[det.name] = np.asarray(det.psd.interpolate(det.data.frequencies).values)[
+            mask
+        ]
+        cal[det.name] = {
+            "f": np.geomspace(cfg.f_min, cfg.f_max, 10),
+            **{k: np.zeros(10) for k in ("mu_A", "mu_phi", "sigma_A", "sigma_phi")},
+        }
+    return start, f[mask], strain, psd, cal
+
+
+def prepare(cfg: AlignedConfig, base: Path):
+    """Read and validate the event before compiling any native code."""
+    from jimgw.core.single_event.aligned.likelihood import calibration_curve
+
+    data = cfg.data
+    if isinstance(data, _Band):
+        start = data.start_time
+        f, strain, psd, cal = _load_band(base / data.path, data.detectors)
+    else:
+        start, f, strain, psd, cal = _open_data(data)
+    if (
+        f.ndim != 1
+        or len(f) < 2
+        or f.dtype != np.float64
+        or not np.isfinite(f).all()
+        or f[0] <= 0
+    ):
+        raise ValueError("grid must be a positive finite float64 frequency vector")
+    df = float(f[1] - f[0])
+    if df <= 0 or not np.allclose(np.diff(f), df, rtol=1e-10, atol=0.0):
+        raise ValueError("grid must be uniformly spaced and increasing")
+    cfg.check_epoch(data.trigger_time - start, 1 / df)
+    usable = (
+        f <= 1024 if cfg.prior.lambda_max is not None else np.ones(f.size, dtype=bool)
+    )
+    if usable.sum() < 2:
+        raise ValueError("Insufficient bins for the tidal search below 1024 Hz")
+    for d in data.detectors:
+        h, n = strain[d], psd[d]
+        if h.shape != f.shape or h.dtype != np.complex128 or not np.isfinite(h).all():
+            raise ValueError(f"{d}_strain must be finite complex128 on grid")
+        if (
+            n.shape != f.shape
+            or n.dtype != np.float64
+            or not (n > 0).all()
+            or not np.isfinite(n[usable]).any()
+            or np.any(np.isfinite(n[:-1]) & ~np.isfinite(n[1:]))
+        ):
+            raise ValueError(
+                f"{d}_psd must be positive float64 with only a low-frequency infinity mask"
+            )
+        if any(v.shape != (10,) or v.dtype.kind != "f" for v in cal[d].values()):
+            raise ValueError(
+                f"{d} calibration arrays must each have ten floating-point entries"
+            )
+        calibration_curve(f, cal[d])
+    p = cfg.prior
+    settings = {
+        "waveform": cfg.waveform.approximant,
+        "detectors": data.detectors,
+        "gps": data.trigger_time,
+        "start": start,
+        "phase_c": 0.0,
+        "f_ref": cfg.waveform.f_ref,
+        "df": df,
+        "calibration": cal,
+        "bounds": p.model_dump(exclude={"lambda_max", "ra", "dec"}, mode="json"),
+        "truth": {} if p.lambda_max is None else {"ra": p.ra, "dec": p.dec},
+        "lambda_max": p.lambda_max,
+    }
+    return settings, f, strain, psd
+
+
+def _sample(cfg: AlignedConfig, band, directory):
+    import jax
+
+    try:
+        from ripplegw.waveforms.cbc import native as waveform
+    except ImportError as exc:
+        raise ImportError(
+            "Install ripple with native aligned waveform support before running this sampler."
+        ) from exc
+
+    from jimgw.core.single_event import fused
+    from jimgw.core.single_event.aligned import native, staged
+
+    opt = cfg.sampler
+    backend = opt.backend
+    device = jax.devices()[0]
+    expected = "gpu" if backend == "cuda" else "cpu"
+    if device.platform != expected:
+        raise ValueError(
+            f"Requested {backend}, but JAX selected {device.platform}. Set JAX_PLATFORMS={backend} and check the installation."
+        )
+    arch = (
+        str(device.compute_capability).replace(".", "") if backend == "cuda" else None
+    )
+    logger.info("Building native %s kernels for %s", backend, device.device_kind)
+    start = perf_counter()
+    lib = fused.compile_native(
+        directory, backend, architecture=arch, waveform=True, fast=True
+    )
+    bindings = {
+        "bin_kernel": fused.register_bins(lib, backend, project=True),
+        "waveform_kernel": waveform.register(lib, backend),
+        "density_kernels": native.register(lib, backend),
+        "walk_kernel": native.register_walk(lib, backend, stage=True),
+        "exact_kernel": native.register_exact(lib, backend),
+    }
+    build = perf_counter() - start
+    logger.info("Running search, pilots, final sampling and dense reweighting")
+    result = staged.run(
+        *band,
+        seed=cfg.seed,
+        pilot=staged.Schedule(**opt.pilot.model_dump()),
+        final=staged.Schedule(**opt.final.model_dump()),
+        chunk_size=opt.chunk_size,
+        dlogz=opt.dlogz,
+        max_iter=opt.max_iter,
+        binned_reweight=True,
+        fixed_geometry=True,
+        banded=True,
+        **bindings,
+    )
+    jax.effects_barrier()
+    return result, build, device.device_kind
+
+
+def _write_results(out: Path, cfg: AlignedConfig, band, result, build, device):
+    from jimgw.core.single_event.aligned.likelihood import intervals
+
+    correction = result.correction
+    if correction is None:
+        raise ValueError("Missing dense correction")
+    settings, f, _, _ = band
+    names = list(intervals(settings))
+    stages = [
+        {
+            "seed": stage.seed,
+            "schedule": asdict(stage.schedule),
+            "bins": stage.bins,
+            "sampler_compile_s": stage.compile_seconds,
+            "sampling_s": stage.execute_seconds,
+            "refit_s": stage.refit_seconds,
+            "wall_s": stage.wall_seconds,
+        }
+        for stage in result.stages
+    ]
+    summary = {
+        "data_source": cfg.data.type,
+        "calibration": "identity" if isinstance(cfg.data, _OpenData) else "from file",
+        "trigger_time": cfg.data.trigger_time,
+        "device": device,
+        "backend": cfg.sampler.backend,
+        "detectors": cfg.data.detectors,
+        "waveform": cfg.waveform.approximant,
+        "seed": cfg.seed,
+        "parameters": names,
+        "start_time": settings["start"],
+        "df": settings["df"],
+        "f_min": float(f[0]),
+        "f_max": float(f[-1]),
+        "dense_draws": int(correction.count.sum()),
+        "distinct_draws": len(correction.points),
+        "log_evidence": float(correction.log_evidence),
+        "log_evidence_error": float(correction.error),
+        "ess_fraction": float(correction.ess_fraction),
+        "stages": stages,
+        "timing": {
+            "native_build_s": build,
+            "search_s": result.search_seconds,
+            "sampling_s": sum(stage.execute_seconds for stage in result.stages),
+            "correction_s": result.correction_seconds,
+            "analysis_including_correction_s": result.total_seconds,
+        },
+        "invalid_calibration": "phase-only",
+    }
+    payload = json.dumps(summary, indent=2, allow_nan=False)
+    np.savez(out / "posterior.npz", **asdict(correction), parameters=np.array(names))
+    (out / "summary.json").write_text(payload + "\n")
+    logger.info(
+        "Corrected log evidence %.4f +/- %.4f, ESS retained %.2f%%",
+        correction.log_evidence,
+        correction.error,
+        100 * correction.ess_fraction,
+    )
+
+
+def run_aligned(cfg: AlignedConfig, config: Path, *, check: bool) -> str:
+    """Check local data or run the fast sampler and save corrected draws."""
+    base = config.absolute().parent
+    dest = base / cfg.output.dir
+    if dest.exists() or dest.is_symlink():
+        raise FileExistsError(
+            f"Output directory already exists: {dest}. Choose a new output.dir."
+        )
+    label = f"{cfg.waveform.approximant} on {', '.join(cfg.data.detectors)} ({cfg.sampler.backend})"
+    if isinstance(cfg.data, _OpenData):
+        label += " using GWOSC with identity calibration"
+        if check:
+            return f"Valid configuration for {label}. No data downloaded."
+    import jax
+
+    jax.config.update("jax_enable_x64", True)
+    logger.info("%s", label)
+    if not check and isinstance(cfg.data, _OpenData):
+        logger.info("Using identity calibration without calibration uncertainty")
+    band = prepare(cfg, base)
+    if check:
+        return (
+            f"Validated {label}, {len(band[1])} frequency bins. No sampling performed."
+        )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=dest.parent) as tmp:
+        folder = Path(tmp)
+        output = folder / "results"
+        output.mkdir()
+        (output / "config.toml").write_bytes(config.read_bytes())
+        result, build, device = _sample(cfg, band, folder)
+        _write_results(output, cfg, band, result, build, device)
+        dest.mkdir()
+        for file in output.iterdir():
+            file.rename(dest / file.name)
+    return f"Saved summary.json, posterior.npz and config.toml in {dest}"

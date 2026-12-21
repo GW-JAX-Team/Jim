@@ -1,4 +1,5 @@
 import logging
+import subprocess
 import tomllib
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -81,6 +82,19 @@ def run(
             metavar="PATH",
         ),
     ] = None,
+    profile: Annotated[
+        Optional[Literal["flowmc", "aligned-bbh", "aligned-bns", "aligned-gwosc"]],
+        typer.Option(
+            "--profile", help="Choose a template for --init (default: flowmc)."
+        ),
+    ] = None,
+    check: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help="Validate configuration and aligned local inputs without sampling.",
+        ),
+    ] = False,
     verbose: Annotated[
         bool, typer.Option("--verbose", "-v", help="Enable verbose logging.")
     ] = False,
@@ -91,7 +105,11 @@ def run(
     # jimgw logger is isolated (propagate=False), so set its level directly.
     logging.getLogger("jimgw").setLevel(level)
 
+    if profile is not None and init is None:
+        raise typer.BadParameter("--profile requires --init.")
     if init is not None:
+        if config is not None or check:
+            raise typer.BadParameter("Use --init separately from CONFIG or --check.")
         if init.exists():
             typer.echo(
                 f"Error: {init} already exists. Choose a different path.", err=True
@@ -99,7 +117,13 @@ def run(
             raise typer.Exit(code=2)
         try:
             init.parent.mkdir(parents=True, exist_ok=True)
-            init.write_text(_INIT_TEMPLATE)
+            text = _INIT_TEMPLATE
+            if profile and profile != "flowmc":
+                text = (
+                    Path(__file__).parent / "templates" / f"{profile}.toml"
+                ).read_text()
+            with init.open("x") as stream:
+                stream.write(text)
         except OSError as exc:
             typer.echo(f"Error: could not write template to {init}: {exc}", err=True)
             raise typer.Exit(code=2) from exc
@@ -125,11 +149,38 @@ def run(
 
     logger.info("Loaded config from %s", config)
 
+    sampler = raw.get("sampler")
+    if isinstance(sampler, dict) and sampler.get("type") == "aligned":
+        from jimgw.cli._aligned import AlignedConfig, run_aligned
+
+        try:
+            aligned = AlignedConfig.model_validate(raw)
+            _log_versions("aligned")
+            typer.echo(run_aligned(aligned, config, check=check))
+        except (
+            ValueError,
+            OSError,
+            RuntimeError,
+            ImportError,
+            subprocess.CalledProcessError,
+        ) as exc:
+            if verbose:
+                logger.exception("Aligned analysis failed")
+            typer.echo(f"Aligned analysis error: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+        return
+
     try:
         cfg = PipelineConfig.model_validate(raw)
     except ValidationError as exc:
         typer.echo(f"Config validation error:\n{exc}", err=True)
         raise typer.Exit(code=2) from exc
+
+    if check:
+        typer.echo(
+            f"Valid configuration for {cfg.sampler.type}. No sampling performed."
+        )
+        return
 
     _log_config_summary(cfg)
     _log_versions(cfg.sampler.type)

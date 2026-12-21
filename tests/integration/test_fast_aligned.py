@@ -454,3 +454,56 @@ def test_three_site_tables(edges):
         native._fast_pack(f, meta, dict(settings, detectors=["H1", "L1", "L1"]))
     with pytest.raises(ValueError, match="edge grid"):
         native._fast_pack(np.geomspace(20, 2000, 1025), meta, settings)
+
+
+@pytest.mark.slow
+def test_aligned_cli_posterior(tmp_path):
+    """Run a complete small event from TOML through the native sampler."""
+    import json
+    import tomllib
+
+    import tomli_w
+    from typer.testing import CliRunner
+
+    from jimgw.cli import app
+
+    settings, f, data, psd, _ = _detector_band()
+    config = tmp_path / "event.toml"
+    runner = CliRunner()
+    init = runner.invoke(app, ["--init", str(config), "--profile", "aligned-bbh"])
+    assert init.exit_code == 0, init.output
+    raw = tomllib.loads(config.read_text())
+    raw["data"].update(trigger_time=settings["gps"], start_time=settings["start"])
+    raw["prior"] = settings["bounds"]
+    raw["seed"] = 5
+    stage = {"live": 24, "delete": 6, "steps": 8}
+    raw["sampler"].update(
+        backend=BACKEND, pilot=stage, final=stage, dlogz=2.0, max_iter=300, chunk_size=6
+    )
+    config.write_text(tomli_w.dumps(raw))
+    arrays = {"grid": f}
+    for d in settings["detectors"]:
+        arrays[d + "_strain"] = data[d]
+        arrays[d + "_psd"] = psd[d]
+        for k, v in settings["calibration"][d].items():
+            arrays[d + "_" + k] = v
+    np.savez(tmp_path / raw["data"]["path"], **arrays)
+    response = runner.invoke(app, [str(config)], catch_exceptions=False)
+    assert response.exit_code == 0, response.output
+    out = tmp_path / raw["output"]["dir"]
+    report = json.loads((out / "summary.json").read_text())
+    assert report["backend"] == BACKEND
+    assert report["dense_draws"] == 5000
+    assert len(report["stages"]) == 3
+    assert [s["schedule"] for s in report["stages"]] == [stage] * 3
+    assert (out / "config.toml").read_bytes() == config.read_bytes()
+    with np.load(out / "posterior.npz", allow_pickle=False) as rows:
+        assert rows["count"].sum() == 5000
+        assert rows["points"].shape == (report["distinct_draws"], 10)
+        assert rows["parameters"].tolist() == report["parameters"]
+        assert rows["weights"].sum() == pytest.approx(1.0)
+        assert np.isfinite(rows["dense"]).all()
+        assert rows["log_evidence"] == report["log_evidence"]
+        assert rows["error"] == report["log_evidence_error"]
+    again = runner.invoke(app, [str(config)])
+    assert again.exit_code == 2 and "already exists" in again.output

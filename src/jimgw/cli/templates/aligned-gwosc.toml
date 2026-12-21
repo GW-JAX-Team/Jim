@@ -1,0 +1,35 @@
+seed = 1
+
+[data]
+type = "gwosc"
+detectors = ["H1", "L1"]
+trigger_time = 1126259462.391
+duration = 4.0
+post_trigger_duration = 2.0
+psd_duration = 1024.0
+f_min = 20.0
+f_max = 896.0
+calibration = "identity"
+
+[waveform]
+approximant = "IMRPhenomD"
+f_ref = 20.0
+
+[prior]
+M_c = [21.418182160215295, 41.97447913941358]
+q_min = 0.05
+a_max = 0.99
+d_L = [10.0, 10000.0]
+t_c = [-0.09999990463256836, 0.09999990463256836]
+
+[sampler]
+type = "aligned"
+backend = "cpu"
+pilot = { live = 1024, delete = 512, steps = 28 }
+final = { live = 2048, delete = 512, steps = 112 }
+chunk_size = 128
+dlogz = 0.1
+max_iter = 1000
+
+[output]
+dir = "output/GW150914-open"

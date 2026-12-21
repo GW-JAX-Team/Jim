@@ -1,0 +1,398 @@
+"""Unit and integration checks for fast fp32 walks and fused fp64 exact likelihood."""
+
+import ctypes
+import subprocess
+from pathlib import Path
+
+import jax
+import numpy as np
+import pytest
+
+jax.config.update("jax_enable_x64", True)
+
+
+from jimgw.core.single_event import fused
+from jimgw.core.single_event.aligned import (
+    binning,
+    coordinates,
+    likelihood,
+    native,
+    proposals,
+    staged,
+)
+
+ripple_native = pytest.importorskip(
+    "ripplegw.waveforms.cbc.native",
+    reason="Install ripple with native aligned waveforms to test the fast sampler.",
+    exc_type=ModuleNotFoundError,
+)
+
+BACKEND = "cuda" if jax.default_backend() == "gpu" else "cpu"
+
+
+def _two_detector_band(*, tidal=False):
+    if tidal:
+        f = np.arange(30.0, 512.0, 0.5, dtype=np.float64)
+        df = 0.5
+        nodes = np.geomspace(20.0, 2048.0, 10)
+    else:
+        f = np.arange(20.0, 512.0, 0.25, dtype=np.float64)
+        df = 0.25
+        nodes = np.geomspace(20.0, 1024.0, 10)
+
+    def make_cal(seed):
+        rng = np.random.default_rng(seed)
+        return {
+            "f": nodes,
+            "mu_A": rng.normal(0.0, 0.01, 10),
+            "mu_phi": rng.normal(0.0, 0.01, 10),
+            "sigma_A": np.full(10, 0.02),
+            "sigma_phi": np.full(10, 0.02),
+        }
+
+    settings = {
+        "detectors": ["H1", "L1"],
+        "calibration": {"H1": make_cal(1), "L1": make_cal(2)},
+        "gps": 1126259462.4,
+        "start": 1126259460.4,
+        "waveform": "IMRPhenomD_NRTidalv2" if tidal else "IMRPhenomD",
+        "f_ref": 30.0 if tidal else 20.0,
+        "phase_c": 0.0,
+        "df": df,
+        "truth": {"ra": 3.44616, "dec": -0.408084},
+        "lambda_max": 3000.0 if tidal else None,
+        "bounds": {
+            "M_c": [1.196, 1.199] if tidal else [27.0, 32.0],
+            "q_min": 0.5 if tidal else 0.3,
+            "a_max": 0.05 if tidal else 0.8,
+            "d_L": [20.0, 100.0] if tidal else [200.0, 1000.0],
+            "t_c": [-0.1, 0.1],
+        },
+    }
+    psd_val = np.full_like(f, 1e-46 if tidal else 1e-45)
+    psd = {"H1": psd_val.copy(), "L1": psd_val.copy()}
+    psd["H1"][0] = np.inf
+
+    # Inject a clean signal so log-likelihoods are realistic O(100-200).
+    base_data = {
+        "H1": np.zeros_like(f, dtype=np.complex128),
+        "L1": np.zeros_like(f, dtype=np.complex128),
+    }
+    tmp_model = likelihood.from_band(settings, f, base_data, psd, fixed_geometry=True)
+    if tidal:
+        truth = np.array(
+            [1.1975, 0.85, 0.01, -0.01, 45.0, 2.4, 0.7, 0.01, 350.0, 500.0]
+        )
+    else:
+        truth = np.array([29.5, 0.8, 0.1, -0.1, 500.0, 0.8, 1.1, 0.01, 1.9, -0.7])
+    h_h1, h_l1 = tmp_model.band.project(tmp_model.point(truth), tmp_model.band.grid)
+    data = {"H1": np.asarray(h_h1), "L1": np.asarray(h_l1)}
+    return settings, f, data, psd, truth
+
+
+@pytest.mark.skipif(BACKEND != "cpu", reason="CPU table decoder")
+def test_cpu_clamped_basis(tmp_path):
+    """The actual decoded cubic basis must sum to one up to and past the last node."""
+    p = tmp_path
+    src = Path(fused.__file__).parent
+    (p / "ripple_coefficients.inc").write_text(ripple_native.coefficient_source())
+    (p / "ripple_fast_tables.inc").write_text(ripple_native.fast_table_source())
+    subprocess.run(
+        [
+            "c++",
+            "-std=c++17",
+            "-fPIC",
+            "-shared",
+            "-DJIM_FAST_WALKS",
+            "-DRIPPLE_ALIGNED",
+            "-I" + str(p),
+            "-I" + str(src),
+            "-I" + str(Path(ripple_native.__file__).parent),
+            "-I" + jax.ffi.include_dir(),
+            str(Path(__file__).with_name("clamped_basis.cc")),
+            "-o",
+            str(p / "endpoint.so"),
+        ],
+        check=True,
+    )
+    lib = ctypes.CDLL(str(p / "endpoint.so"))
+    lib.decode.argtypes = [ctypes.c_void_p] * 2
+    lib.decode.restype = ctypes.c_float
+    s = {
+        "gps": 2.0,
+        "start": 0.0,
+        "detectors": ["H1", "L1"],
+        "calibration": {d: {"f": np.geomspace(20, 100, 10)} for d in ["H1", "L1"]},
+    }
+    for f in (99, 100, 101):
+        meta = (
+            np.full(3, 1e-22),
+            np.zeros(3),
+            np.ones(2),
+            [np.ones((2, 4))] * 2,
+            [np.ones((2, 3))] * 2,
+            [np.log([22.0, f])] * 2,
+        )
+        grid, data = map(
+            np.ascontiguousarray,
+            native._fast_pack(np.array([20.0, 50.0, 160.0]), meta, s),
+        )
+        assert lib.decode(grid.ctypes.data, data.ctypes.data) == pytest.approx(
+            1.0, abs=1e-7, rel=0
+        )
+
+
+@pytest.fixture(scope="module")
+def fast_lib(tmp_path_factory):
+    """Compile the fast native shared library once per module."""
+    out = tmp_path_factory.mktemp("fast_" + BACKEND)
+    arch = (
+        str(jax.devices()[0].compute_capability).replace(".", "")
+        if BACKEND == "cuda"
+        else None
+    )
+    path = fused.compile_native(
+        out, BACKEND, architecture=arch, waveform=True, fast=True
+    )
+    assert Path(path).exists()
+    return path
+
+
+@pytest.mark.parametrize("tidal", [False, True])
+def test_exact_likelihood_matches_jax(fast_lib, tidal):
+    """Check fused fp64 exact likelihood matches JAX fp64 on BBH and BNS."""
+    settings, f, data, psd, truth = _two_detector_band(tidal=tidal)
+    model = likelihood.from_band(settings, f, data, psd, fixed_geometry=True)
+    exact_target = native.register_exact(fast_lib, BACKEND)
+    exact_fn = native.exact_likelihood(model, exact_target, phase_fallback=True)
+
+    rng = np.random.default_rng(42 + int(tidal))
+    lo, hi = model.bounds.T
+    pts = np.vstack([truth, lo + (hi - lo) * rng.uniform(0.15, 0.85, size=(7, 10))])
+
+    native_scores = np.asarray(exact_fn(pts))
+    jax_scores = np.array(
+        [float(model.calibration(model.point(x)).phase_fallback()) for x in pts]
+    )
+    assert np.all(np.isfinite(native_scores))
+    max_diff = float(np.max(np.abs(native_scores - jax_scores)))
+    assert max_diff < 1e-8, (
+        f"max_diff={max_diff}, native={native_scores}, jax={jax_scores}"
+    )
+
+
+def test_exact_strict_invalid_shift(fast_lib):
+    """Distinguish a failed strict expansion from explicit phase fallback."""
+    settings, f, data, psd, truth = _two_detector_band(tidal=True)
+    model = likelihood.from_band(settings, f, data, psd, fixed_geometry=True)
+    target = native.register_exact(fast_lib, BACKEND)
+    truth[4], truth[7] = 20.1, 0.05
+    assert np.isnan(model.log_likelihood(truth))
+    assert np.isnan(native.exact_likelihood(model, target)(truth[None, :])[0])
+    fallback = native.exact_likelihood(model, target, phase_fallback=True)
+    expected = model.calibration(model.point(truth)).phase_fallback()
+    assert np.isfinite(expected)
+    np.testing.assert_allclose(fallback(truth[None, :]), expected, rtol=0, atol=1e-8)
+    model.settings["waveform"] = "IMRPhenomD"
+    with pytest.raises(ValueError, match="waveform"):
+        native.exact_likelihood(model, target)
+
+
+@pytest.mark.parametrize("tidal", [False, True])
+def test_fast_walk_and_stage(fast_lib, tidal, monkeypatch):
+    """Check fast native walk scoring and end-to-end staged.run convergence."""
+    settings, f, data, psd, truth = _two_detector_band(tidal=tidal)
+    wf_target = ripple_native.register(fast_lib, BACKEND)
+    bin_target = fused.register_bins(fast_lib, BACKEND, project=True)
+    density_targets = native.register(fast_lib, BACKEND)
+    walk_target = native.register_walk(fast_lib, BACKEND, stage=False)
+    stage_target = native.register_walk(fast_lib, BACKEND, stage=True)
+    exact_target = native.register_exact(fast_lib, BACKEND)
+
+    model = likelihood.from_band(
+        settings, f, data, psd, waveform_kernel=wf_target, fixed_geometry=True
+    )
+    fid = staged.point_fiducial(model, truth)
+    walk_tables = []
+    fast_tables = []
+    _edges, score_fn = binning.pilot_tables(
+        model,
+        fid,
+        phase_fallback=True,
+        bin_kernel=bin_target,
+        density_kernels=density_targets,
+        walk_tables=walk_tables,
+        waveform_kernel=wf_target,
+        fast_tables=fast_tables,
+    )
+    assert score_fn is not None
+    assert len(fast_tables) == 1
+
+    chart, bounds = proposals.sampling_chart(model, fid.intrinsic["M_c"])
+    if not tidal:
+        chart, bounds = coordinates.detector_chart(chart, bounds)
+
+    walk = native.prepare_walk(
+        walk_target,
+        4,
+        chart,
+        bounds,
+        *walk_tables,
+        banded=True,
+        fast_meta=fast_tables[0],
+    )
+    assert walk.banded
+
+    def zero(points):
+        return lambda _: (
+            np.zeros_like(points),
+            np.ones_like(points[:, :1]),
+            np.zeros_like(points),
+            np.ones_like(points),
+        )
+
+    # Check single-step proposal evaluation agrees with fp64 binned density.
+    rng = np.random.default_rng(123 + int(tidal))
+    lo, hi = np.asarray(bounds, dtype=float).T
+    width = hi - lo
+    vol = float(np.log(width).sum())
+    c_truth = np.asarray(chart.forward(jax.numpy.asarray(truth)), dtype=np.float64)
+    u_truth = (c_truth - lo) / width
+    u0 = np.clip(
+        u_truth[None, :] + rng.uniform(-0.02, 0.02, size=(8, 10)), 1e-4, 1.0 - 1e-4
+    ).astype(np.float32)
+    u0[0] = u_truth.astype(np.float32)
+
+    # Mismatched packed layout must fail before reading detector rows.
+    corrupted = walk._replace(
+        grid=walk.grid.at[-2, 3].set(1),
+        data=jax.numpy.zeros((2, 12 * ((len(walk.grid) - 2) // 3) + 10, 4), dtype="f"),
+    )
+    with pytest.raises(Exception, match="fast walk grid metadata"):
+        jax.block_until_ready(
+            corrupted.run(u0, np.zeros(8, dtype="f"), np.float32(0), zero(u0), True)
+        )
+
+    def run_stage(tables):
+        stage = tables._replace(target=stage_target).stage(8, 2, 1, 0.1, False)
+        result = stage(
+            jax.random.key(42), u0, np.zeros(8, dtype="f"), None, np.ones(1, dtype="f")
+        )
+        jax.block_until_ready(result)
+
+    with pytest.raises(Exception, match="fast stage grid metadata"):
+        run_stage(corrupted)
+
+    # Check the native handlers directly, bypassing Python table preparation.
+    for sites in (1, 3):
+        idx = np.arange(sites) % 2
+        wrong_sites = walk._replace(
+            data=walk.data[idx],
+            sigma=walk.sigma[idx],
+            config=jax.numpy.concatenate(
+                [walk.config[:44], walk.config[44:].reshape(2, 13)[idx].ravel()]
+            ),
+        )
+        with pytest.raises(Exception, match="Inconsistent walk buffers"):
+            jax.block_until_ready(
+                wrong_sites.run(
+                    u0, np.zeros(8, dtype="f"), np.float32(0), zero(u0), True
+                )
+            )
+        with pytest.raises(Exception, match="Inconsistent native stage buffers"):
+            run_stage(wrong_sites)
+
+    _pts, scores, acc, bad = walk.run(
+        u0,
+        np.full(8, -1e9, dtype=np.float32),
+        np.float32(-1e9),
+        zero(u0),
+        trace=False,
+    )
+    assert not bool(bad)
+    assert int(acc) > 0
+    scores_np = np.asarray(scores, dtype=float)
+
+    inverse = native.transform(chart, density_targets, with_beams=True)
+    for i in range(8):
+        _, lp, _ = inverse(lo + width * u0[i].astype(np.float64))
+        assert (scores_np[i] > -1e8) == bool(np.isfinite(lp))
+        if scores_np[i] > -1e8:
+            c = lo + width * u0[i].astype(np.float64)
+            x, lp, beams = inverse(c)
+            ref = float(lp) + float(score_fn(x, beams)) + vol
+            # fp32 waveform + per-bin midpoint spline tolerance vs fp64 integrated moments
+            assert abs(scores_np[i] - ref) < max(0.5, 5e-3 * abs(ref)), (
+                f"row {i}: fast={scores_np[i]} ref={ref}"
+            )
+
+    if tidal:
+        edge = np.tile(u_truth, (10, 1)).astype("f")
+        edge[:, 0] = [0, 1e-5, 1e-4, 5e-4, 0.5, 1 - 5e-4, 1 - 1e-4, 1 - 1e-5, 0.8, 1]
+        _, values, accepted, bad = walk.run(
+            edge,
+            np.full(len(edge), -np.inf, dtype="f"),
+            np.float32(-np.inf),
+            zero(edge),
+            True,
+        )
+        assert not bool(bad)
+        expected = np.array([False] + [True] * 8 + [False])
+        np.testing.assert_array_equal(np.isfinite(values), expected)
+        np.testing.assert_array_equal(accepted, walk.steps * expected)
+
+    # Intercept the actual sampler's initial draws and replay a zero move
+    # with a separately registered replacement kernel at each fiducial.
+    prepare = native.prepare_walk
+    execute = staged._Execution.__call__
+    seen = []
+
+    def capture(*args, **kwargs):
+        kernel = prepare(*args, **kwargs)
+        seen.append(kernel._replace(target=walk_target, steps=1))
+        return kernel
+
+    def audit(self, name, fn, *args):
+        result = execute(self, name, fn, *args)
+        if name == "initial":
+            pts = np.asarray(args[0])
+            _, replay, _, bad = seen[-1].run(
+                pts,
+                np.full(len(pts), -np.inf, dtype="f"),
+                np.float32(-np.inf),
+                zero(pts),
+                True,
+            )
+            assert not bool(bad)
+            np.testing.assert_array_equal(result, replay)
+        return result
+
+    monkeypatch.setattr(native, "prepare_walk", capture)
+    monkeypatch.setattr(staged._Execution, "__call__", audit)
+    # End-to-end staged.run using fast stage + fused exact likelihood.
+    plan = staged.Schedule(24, 6, 8)
+    result = staged.run(
+        settings,
+        f,
+        data,
+        psd,
+        seed=5,
+        pilot=plan,
+        final=plan,
+        dlogz=2.0,
+        max_iter=300,
+        binned_reweight=True,
+        detector_frame=not tidal,
+        fixed_geometry=True,
+        bin_kernel=bin_target,
+        waveform_kernel=wf_target,
+        density_kernels=density_targets,
+        walk_kernel=stage_target,
+        exact_kernel=exact_target,
+        banded=True,
+    )
+    assert result.exact_kernel == exact_target
+    assert result.correction is not None
+    assert np.isfinite(result.correction.log_evidence)
+    assert result.correction.ess_fraction > 0.90
+    assert len(seen) >= 2

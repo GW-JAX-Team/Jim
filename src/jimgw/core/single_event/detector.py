@@ -299,6 +299,8 @@ class GroundBased2G(Detector):
         xarm_tilt: float = 0,
         yarm_tilt: float = 0,
         modes: str = "pc",
+        *,
+        fixed_geometry: bool = False,
     ):
         """Initialize a ground-based detector.
 
@@ -311,6 +313,7 @@ class GroundBased2G(Detector):
             yarm_azimuth (float, optional): Azimuth of the y-arm in radians. Defaults to 0.
             xarm_tilt (float, optional): Tilt of the x-arm in radians. Defaults to 0.
             yarm_tilt (float, optional): Tilt of the y-arm in radians. Defaults to 0.
+            fixed_geometry: Freeze the site, data and PSD at construction and reuse its tensor and vertex.
             modes (str, optional): Polarization modes. Defaults to "pc".
         """
         super().__init__()
@@ -328,30 +331,59 @@ class GroundBased2G(Detector):
         self.polarization_mode = [Polarization(m) for m in modes]
         self.data = Data()
         self.psd = PowerSpectrum()
-        self._validate_geometry()
+        self._fixed_response: tuple[Array, Array] | None = None
+        if type(fixed_geometry) is not bool:
+            raise TypeError("Expected a boolean fixed geometry selection")
+        if fixed_geometry:
+            with jax.ensure_compile_time_eval():
+                self._validate_site_parameters()
+                self._fixed_response = self._site_response(
+                    float(self.latitude),
+                    float(self.longitude),
+                    float(self.elevation),
+                    float(self.xarm_azimuth),
+                    float(self.yarm_azimuth),
+                    float(self.xarm_tilt),
+                    float(self.yarm_tilt),
+                )
+            self._freeze()
+        else:
+            self._validate_geometry()
 
     # ------------------------------------------------------------------
     # Geometry validation
     # ------------------------------------------------------------------
 
+    @staticmethod
+    @jax.jit
+    def _site_response(lat, lon, height, x_azimuth, y_azimuth, x_tilt, y_tilt):
+        """Reuse the ordinary detector equations for all immutable aligned sites."""
+        x = GroundBased2G._get_arm(lat, lon, x_tilt, x_azimuth)
+        y = GroundBased2G._get_arm(lat, lon, y_tilt, y_azimuth)
+        return GroundBased2G._arm_tensor(x, y), GroundBased2G._vertex(lat, lon, height)
+
+    def _validate_site_parameters(self) -> None:
+        for name in self._geometry_names:
+            try:
+                value = jnp.asarray(getattr(self, name))
+                valid = (
+                    value.ndim == 0
+                    and jnp.issubdtype(value.dtype, jnp.number)
+                    and not jnp.iscomplexobj(value)
+                    and bool(jnp.isfinite(value))
+                )
+            except (TypeError, ValueError):
+                valid = False
+            if not valid:
+                raise ValueError(
+                    f"Detector {self.name} {name} must be a finite real scalar."
+                )
+
     def _validate_geometry(self) -> None:
         """Reject unusable mutable geometry before any detector is frozen."""
         with jax.ensure_compile_time_eval():
-            for name in self._geometry_names:
-                try:
-                    value = jnp.asarray(getattr(self, name))
-                    valid = (
-                        value.ndim == 0
-                        and jnp.issubdtype(value.dtype, jnp.number)
-                        and not jnp.iscomplexobj(value)
-                        and bool(jnp.isfinite(value))
-                    )
-                except (TypeError, ValueError):
-                    valid = False
-                if not valid:
-                    raise ValueError(
-                        f"Detector {self.name} {name} must be a finite real scalar."
-                    )
+            if self._fixed_response is None:
+                self._validate_site_parameters()
             if not bool(jnp.all(jnp.isfinite(self.tensor))) or not bool(
                 jnp.all(jnp.isfinite(self.vertex))
             ):
@@ -442,7 +474,12 @@ class GroundBased2G(Detector):
             Float[Array, "3 3"]: The 3x3 detector tensor in geocentric coordinates.
         """
         # TODO: this could easily be generalized for other detector geometries
-        arm1, arm2 = self.arms
+        if self._fixed_response is not None:
+            return self._fixed_response[0]
+        return self._arm_tensor(*self.arms)
+
+    @staticmethod
+    def _arm_tensor(arm1, arm2):
         return 0.5 * (
             jnp.einsum("i,j->ij", arm1, arm1) - jnp.einsum("i,j->ij", arm2, arm2)
         )
@@ -456,10 +493,12 @@ class GroundBased2G(Detector):
         """
         # Eqs. (B11-B13) of arXiv:gr-qc/0008066, except for a typo in the definition
         # of the local radius; see Section 2.1 of LIGO-T980044-10.
-        # get detector and Earth parameters
-        lat = self.latitude
-        lon = self.longitude
-        h = self.elevation
+        if self._fixed_response is not None:
+            return self._fixed_response[1]
+        return self._vertex(self.latitude, self.longitude, self.elevation)
+
+    @staticmethod
+    def _vertex(lat, lon, h):
         major, minor = EARTH_SEMI_MAJOR_AXIS, EARTH_SEMI_MINOR_AXIS
         # compute vertex location
         r = major**2 * (
@@ -1478,8 +1517,8 @@ class GroundBased3G(GroundBased2G):
 # ----------------------------------------------------------------------
 
 
-def get_H1() -> GroundBased2G:
-    """Return a instance for LIGO Hanford (H1)."""
+def get_H1(*, fixed_geometry: bool = False) -> GroundBased2G:
+    """Return a detector for LIGO Hanford (H1)."""
     return GroundBased2G(
         "H1",
         latitude=(46 + 27.0 / 60 + 18.528 / 3600) * DEG_TO_RAD,
@@ -1490,11 +1529,12 @@ def get_H1() -> GroundBased2G:
         yarm_tilt=1.25e-5,
         elevation=142.554,
         modes="pc",
+        fixed_geometry=fixed_geometry,
     )
 
 
-def get_L1() -> GroundBased2G:
-    """Return a instance for LIGO Livingston (L1)."""
+def get_L1(*, fixed_geometry: bool = False) -> GroundBased2G:
+    """Return a detector for LIGO Livingston (L1)."""
     return GroundBased2G(
         "L1",
         latitude=(30 + 33.0 / 60 + 46.4196 / 3600) * DEG_TO_RAD,
@@ -1505,11 +1545,12 @@ def get_L1() -> GroundBased2G:
         yarm_tilt=-6.107e-4,
         elevation=-6.574,
         modes="pc",
+        fixed_geometry=fixed_geometry,
     )
 
 
-def get_V1() -> GroundBased2G:
-    """Return a instance for Virgo (V1)."""
+def get_V1(*, fixed_geometry: bool = False) -> GroundBased2G:
+    """Return a detector for Virgo (V1)."""
     return GroundBased2G(
         "V1",
         latitude=(43 + 37.0 / 60 + 53.0921 / 3600) * DEG_TO_RAD,
@@ -1520,6 +1561,7 @@ def get_V1() -> GroundBased2G:
         yarm_tilt=0,
         elevation=51.884,
         modes="pc",
+        fixed_geometry=fixed_geometry,
     )
 
 

@@ -213,6 +213,11 @@ class SingleEventLikelihood(LikelihoodBase):
     def _prepare_parameters(
         self, params: Mapping[str, FloatLike]
     ) -> dict[str, FloatLike]:
+        return self.prepare_parameters(params)
+
+    def prepare_parameters(
+        self, params: Mapping[str, FloatLike]
+    ) -> dict[str, FloatLike]:
         """Add marginalization defaults and fixed parameters."""
         prepared_params = dict(params)
         if self.time_marginalization:
@@ -451,7 +456,7 @@ class SingleEventLikelihood(LikelihoodBase):
             return slice(first, first + len(indices))
         return indices
 
-    def _detector_data_in_frequency_range(
+    def detector_data_in_frequency_range(
         self, index: int
     ) -> tuple[
         Float[Array, " n_freq"], Complex[Array, " n_freq"], Float[Array, " n_freq"]
@@ -696,7 +701,7 @@ class TransientLikelihoodFD(SingleEventLikelihood):
             log_likelihood: FloatScalar = jnp.zeros(())
 
             for i, ifo in enumerate(self.detectors):
-                frequencies, fd_data, psd = self._detector_data_in_frequency_range(i)
+                frequencies, fd_data, psd = self.detector_data_in_frequency_range(i)
                 waveform_sky_ifo = {
                     key: waveform_sky[key][self.frequency_indices[i]]
                     for key in waveform_sky
@@ -727,7 +732,7 @@ class TransientLikelihoodFD(SingleEventLikelihood):
             optimal_snr: FloatScalar = jnp.zeros(())
 
             for i, ifo in enumerate(self.detectors):
-                frequencies, fd_data, psd = self._detector_data_in_frequency_range(i)
+                frequencies, fd_data, psd = self.detector_data_in_frequency_range(i)
                 waveform_sky_ifo = {
                     key: waveform_sky[key][self.frequency_indices[i]]
                     for key in waveform_sky
@@ -759,7 +764,7 @@ class TransientLikelihoodFD(SingleEventLikelihood):
             # No marginalization
             log_likelihood: FloatScalar = jnp.zeros(())
             for i, ifo in enumerate(self.detectors):
-                frequencies, fd_data, psd = self._detector_data_in_frequency_range(i)
+                frequencies, fd_data, psd = self.detector_data_in_frequency_range(i)
                 waveform_sky_ifo = {
                     key: waveform_sky[key][self.frequency_indices[i]]
                     for key in waveform_sky
@@ -1788,7 +1793,7 @@ class HeterodynedTransientLikelihoodFD(SingleEventLikelihood):
         f_bins: Float[Array, " n_valid+1"],
     ) -> Complex[Array, "4 n_valid"]:
         i = self.detectors.index(detector)
-        freqs, data, psd = self._detector_data_in_frequency_range(i)
+        freqs, data, psd = self.detector_data_in_frequency_range(i)
 
         data_prod = jnp.array(data * h_ref.conj()) / psd
         self_prod = jnp.array(h_ref * h_ref.conj()) / psd
@@ -2478,7 +2483,7 @@ class MultibandedTransientLikelihoodFD(SingleEventLikelihood):
 
         for i, detector in enumerate(self.detectors):
             logger.info(f"Pre-computing linear coefficients for {detector.name}")
-            _, data_fd, psd = self._detector_data_in_frequency_range(i)
+            _, data_fd, psd = self.detector_data_in_frequency_range(i)
             weighted_data = jnp.zeros(detector.data.n_freq, dtype=data_fd.dtype)
             weighted_data = weighted_data.at[self._detector_data_selections[i]].set(
                 data_fd / psd
@@ -2528,7 +2533,7 @@ class MultibandedTransientLikelihoodFD(SingleEventLikelihood):
         self.quadratic_coeffs = {}
 
         for i, detector in enumerate(self.detectors):
-            _, _, psd = self._detector_data_in_frequency_range(i)
+            _, _, psd = self.detector_data_in_frequency_range(i)
             inverse_psd = jnp.zeros(detector.data.n_freq, dtype=psd.dtype)
             inverse_psd = inverse_psd.at[self._detector_data_selections[i]].set(1 / psd)
 

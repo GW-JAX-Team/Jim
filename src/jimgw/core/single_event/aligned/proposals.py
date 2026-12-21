@@ -1,0 +1,253 @@
+"""Dense aligned-spin sampling coordinates and conditional phase controls."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import jax.numpy as jnp
+import numpy as np
+from jax import Array
+
+from . import likelihood as dense
+
+SHIFT_MAX = 0.05
+
+
+def fixed_phase(match, power, phase):
+    """Apply the orbital phase relative to the zero-phase template."""
+    return jnp.real(match * jnp.exp(2j * phase)) - power / 2
+
+
+@dataclass(frozen=True)
+class Chart:
+    """Replace q, spins, distance and geocentric time in the physical vector."""
+
+    model: dense.Dense
+    response: Callable
+    shift: Callable
+    minimum_scale: float = 0.0
+
+    def scale(self, p):
+        """Keep all physical distances representable even near an antenna null."""
+        value = p["M_c"] ** (5 / 6) * self.response(p)
+        return jnp.maximum(value, self.minimum_scale) if self.minimum_scale else value
+
+    def segment(self, effective, q):
+        """Intersect the constant effective-spin line with both component limits."""
+        cap = self.model.settings["bounds"]["a_max"]
+        total = effective * (1 + q)
+        low = jnp.maximum(-cap, (total - cap) / q)
+        high = jnp.minimum(cap, (total + cap) / q)
+        return low, high - low
+
+    def forward(self, x):
+        """Map physical points on the open support to proposal coordinates."""
+        p = self.model.point(x)
+        q = p["q"]
+        effective = (p["chi_1"] + q * p["chi_2"]) / (1 + q)
+        low, span = self.segment(effective, q)
+        scale = self.scale(p)
+        transformed = x.at[1:5].set(
+            jnp.stack(
+                [jnp.log(q), effective, (p["chi_2"] - low) / span, p["d_L"] / scale]
+            )
+        )
+        return transformed.at[7].set(p["t_c"] - self.shift(p))
+
+    def inverse(self, c):
+        """Return physical coordinates and the inverse map's log absolute determinant."""
+        q = jnp.exp(c[1])
+        low, span = self.segment(c[2], q)
+        second = low + span * c[3]
+        first = (1 + q) * c[2] - q * second
+        x = c.at[1:4].set(jnp.stack([q, first, second]))
+        p = self.model.point(x)
+        scale = self.scale(p)
+        x = x.at[4].set(c[4] * scale).at[7].set(c[7] + self.shift(p))
+        return x, c[1] + jnp.log((1 + q) * span) + jnp.log(scale)
+
+    def log_prior(self, c):
+        """Pull back the normalized physical prior and exclude degenerate spin segments."""
+        return self.pullback(c, self.model.log_prior)
+
+    def pullback(self, c, physical):
+        """Apply the inverse Jacobian once to a physical log density."""
+        return pullback(self.inverse, c, physical)
+
+
+def pullback(inverse, c, physical):
+    """Apply a chart's inverse Jacobian within its open spin and distance support."""
+    x, logdet = inverse(c)
+    inside = (c[1] < 0) & (c[3] > 0) & (c[3] < 1) & (c[4] > 0) & jnp.isfinite(logdet)
+    return jnp.where(inside, physical(x) + logdet, -jnp.inf)
+
+
+def products(h, data, weight, mixed):
+    """Round only after weighting to avoid overflow of inverse PSD and underflow of strain power."""
+    match = weight * data.conj() * h
+    power = weight * (h.real**2 + h.imag**2)
+    if mixed:
+        return match.astype(jnp.complex64), power.astype(jnp.float32)
+    return match, power
+
+
+@dataclass(frozen=True, eq=False)
+class ChirpShift:
+    """Leading inspiral time shift and its reference mass."""
+
+    factor: Array
+    reference: float
+
+    def __call__(self, p):
+        return jnp.clip(
+            self.factor * (p["M_c"] ** (-5 / 3) - self.reference ** (-5 / 3)),
+            -SHIFT_MAX,
+            SHIFT_MAX,
+        )
+
+
+def phase_slope(grid, weights, mc0):
+    """Regress the leading negative inspiral phase difference on frequency about a reference mass."""
+    from ripplegw.constants import MTSUN
+
+    w = weights / jnp.sum(weights)
+    centered = grid - jnp.sum(w * grid)
+    shape = -3 / 128 * (jnp.pi * MTSUN * grid) ** (-5 / 3)
+    factor = jnp.sum(w * centered * shape) / (2 * jnp.pi * jnp.sum(w * centered**2))
+
+    return ChirpShift(factor, mc0)
+
+
+def response_data(model):
+    """Fixed network weights and tensors for the distance coordinate."""
+    from .sites import response_geometry
+
+    band = model.band
+    if band is None:
+        raise ValueError("Expected a conditioned detector band")
+    detectors, gmst = response_geometry(model)
+    sensitivity = jnp.stack(band.weights) * band.grid ** (-7 / 3)
+    weights = jnp.sum(sensitivity, axis=1) / jnp.sum(sensitivity)
+
+    return detectors, gmst, weights, sensitivity
+
+
+def aligned(model, *, reference_mass):
+    """Use the fixed trigger angle for the proposal response, leaving physical rotation to the model."""
+    mass = np.asarray(reference_mass)
+    if mass.ndim or mass.dtype.kind not in "iuf" or not np.isfinite(mass) or mass <= 0:
+        raise ValueError("Expected a positive finite reference chirp mass")
+    detectors, gmst, weights, sensitivity = response_data(model)
+    band = model.band
+
+    def response(p):
+        cos = jnp.cos(p["iota"])
+        total = 0.0
+        for det, w in zip(detectors, weights, strict=True):
+            ant = det.antenna_pattern(p["ra"], p["dec"], p["psi"], gmst)
+            total += w * ((ant["p"] * (1 + cos**2) / 2) ** 2 + (ant["c"] * cos) ** 2)
+        return jnp.sqrt(total)
+
+    return Chart(
+        model, response, phase_slope(band.grid, sensitivity.sum(axis=0), float(mass))
+    )
+
+
+def sampling_chart(model, reference_mass):
+    """Cover the physical prior with a finite transformed integration box.
+
+    The response floor alters the proposal geometry near blind spots,
+    never the physical waveform or the prior. Time is geocentric.
+    """
+    base = aligned(model, reference_mass=reference_mass)
+    bounds = model.bounds.copy()
+    cap = 2000.0 if model.settings["lambda_max"] is None else 4000.0
+    if np.count_nonzero(np.asarray(model.band.weights).sum(axis=0) > 0) < 2:
+        raise ValueError("Need two distinct weighted frequencies for the time shift")
+    chart = Chart(model, base.response, base.shift, bounds[4, 1] / cap)
+    bounds[1] = np.log(bounds[1])
+    bounds[3] = (0.0, 1.0)
+    bounds[4] = (0.0, cap)
+    bounds[7] += np.array([-SHIFT_MAX, SHIFT_MAX])
+    return chart, bounds
+
+
+@dataclass(frozen=True, eq=False)
+class PhaseFit:
+    edges: Array
+    coeff: Array
+    anchor: Array
+
+    def __call__(self, phase):
+        delta = phase - self.anchor
+        slope = self.coeff @ ((delta[1:] + delta[:-1]) / 2)
+        return jnp.clip(slope, -SHIFT_MAX, SHIFT_MAX)
+
+
+@dataclass(frozen=True, eq=False)
+class FullShift:
+    fit: PhaseFit
+    phase: Callable
+
+    def __call__(self, p):
+        return self.fit(self.phase(p))
+
+
+def _phase_fit(edges, power, reference):
+    """Fit the midpoint phase difference with a free intercept and return seconds."""
+    centres = (edges[:-1] + edges[1:]) / 2
+    if (
+        power.shape != centres.shape
+        or reference.shape != edges.shape
+        or not np.isfinite(power).all()
+        or not np.isfinite(reference).all()
+        or not np.isfinite(edges).all()
+        or np.any(np.diff(edges) <= 0)
+        or np.any(power < 0)
+        or np.count_nonzero(power) < 2
+    ):
+        raise ValueError("Invalid phase fit")
+    weights = power / power.sum()
+    x = centres - weights @ centres
+    coeff = jnp.asarray(weights * x / (2 * np.pi * (weights @ (x**2))))
+    return PhaseFit(jnp.asarray(edges), coeff, jnp.asarray(reference))
+
+
+def linear_free_shift(model, intrinsic):
+    """Build an optional full phase shear for Chart.shift on a conditioned band.
+
+    Fit unwrapped ripple phases using network fiducial power. The reference
+    omits tides to keep high frequency bins populated. Candidates retain
+    their sampled tides. The time translation has unit Jacobian.
+    """
+    from ripplegw.waveforms.cbc.aligned import aligned_parts, aligned_phase
+
+    from .binning import phase_edges
+
+    band = model.band
+    if band is None:
+        raise ValueError("Expected a conditioned detector band")
+    grid = np.asarray(band.grid)
+    tidal = model.settings["lambda_max"] is not None
+    idx = phase_edges(grid, tidal=tidal, keep_second=False)
+    edges = jnp.asarray(grid[idx])
+
+    def parameters(p):
+        q = p["q"]
+        params = [p["M_c"], q / (1 + q) ** 2, p["chi_1"], p["chi_2"]]
+        if tidal:
+            params.extend([p["lambda_1"], p["lambda_2"]])
+        theta = jnp.asarray([*params, 1.0, 0.0, 0.0], dtype=jnp.float64)
+        return theta
+
+    fid = dict(intrinsic, lambda_1=0.0, lambda_2=0.0)
+    f_ref = model.settings["f_ref"]
+    amplitude, _ = aligned_parts(band.grid, parameters(fid), f_ref)
+    # Match the reference phase cutoff, which infers df from the sparse grid.
+    reference = aligned_phase(edges, parameters(fid), f_ref)
+    power = np.asarray(band.weights).sum(axis=0) * np.asarray(amplitude) ** 2
+    fit = _phase_fit(grid[idx], np.add.reduceat(power, idx[:-1]), np.asarray(reference))
+
+    def shift(p):
+        return aligned_phase(edges, parameters(p), f_ref)
+
+    return FullShift(fit, shift)

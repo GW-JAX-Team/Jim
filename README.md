@@ -52,12 +52,12 @@ After cloning the repository, run `uv sync` to create a virtual environment with
 
 ## Experimental aligned-spin inference
 
-Jim can run staged nested sampling with IMRPhenomD or IMRPhenomD_NRTidalv2.
+Lightning is Jim's staged nested sampler for aligned-spin analyses with IMRPhenomD or IMRPhenomD_NRTidalv2.
 The fast CUDA walk supports networks of two or three detectors.
 The fast CPU walk supports two detectors.
 The optional native backend combines waveform evaluation, detector projection and likelihood evaluation with the sampling loop on CPU or CUDA.
 The standard Jim likelihood remains available.
-Use `jim-run --init gw150914.toml --profile aligned-gwosc` to create an open-data example.
+Use `jim-run --init gw150914.toml --profile aligned-gwosc` to create an open-data example with `type = "lightning"` in the `[sampler]` section.
 Follow the [step-by-step CLI tutorial](docs/tutorials/aligned_cli.md) to check the configuration, run the analysis and interpret the output.
 The [aligned CLI guide](docs/guides/cli.md#fast-aligned-analyses) covers local data, CPU and CUDA settings, and weighted posterior samples.
 

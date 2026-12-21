@@ -32,6 +32,12 @@ def band(settings):
     return arrays
 
 
+@pytest.mark.parametrize("profile", ["aligned-bbh", "aligned-bns", "aligned-gwosc"])
+def test_lightning_templates(tmp_path, profile):
+    _, raw = template(tmp_path, profile)
+    assert raw["sampler"]["type"] == "lightning"
+
+
 @pytest.mark.parametrize("profile", ["aligned-bbh", "aligned-bns"])
 def test_check_band(tmp_path, profile):
     path, raw = template(tmp_path, profile)
@@ -59,12 +65,25 @@ def test_reject_cpu_three_sites(tmp_path):
     assert "two detectors" in result.output
 
 
-def test_gwosc_check_offline(tmp_path):
-    path, _ = template(tmp_path, "aligned-gwosc")
+@pytest.mark.parametrize("sampler", ["lightning", "aligned"])
+def test_gwosc_check_offline(tmp_path, sampler):
+    path, raw = template(tmp_path, "aligned-gwosc")
+    raw["sampler"]["type"] = sampler
+    path.write_text(tomli_w.dumps(raw))
     result = CliRunner().invoke(app, [str(path), "--check"])
     assert result.exit_code == 0, result.output
+    assert sampler in result.output
     assert "GWOSC" in result.output
     assert "identity" in result.output
+
+
+def test_unknown_sampler_rejected(tmp_path):
+    path, raw = template(tmp_path, "aligned-gwosc")
+    raw["sampler"]["type"] = "lightning-typo"
+    path.write_text(tomli_w.dumps(raw))
+    result = CliRunner().invoke(app, [str(path), "--check"])
+    assert result.exit_code == 2
+    assert "lightning-typo" in result.output
 
 
 def test_standard_template(tmp_path):

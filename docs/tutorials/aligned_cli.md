@@ -1,6 +1,7 @@
 # Run fast aligned-spin inference from a TOML file
 
-Use `jim-run` to analyse GW150914 from open data, then inspect the corrected posterior and the run times.
+Use `jim-run` with Lightning, Jim's staged nested sampler for aligned spins, to analyse GW150914 from open data.
+Then inspect the corrected posterior and the run times.
 The same commands work with your own conditioned data for a binary black hole or binary neutron star.
 
 ## 1. Install Jim and choose a profile
@@ -38,7 +39,7 @@ These are the sections that control the run and its destination.
 
 ```toml
 [sampler]
-type = "aligned"
+type = "lightning"
 backend = "cpu"
 pilot = { live = 1024, delete = 512, steps = 28 }
 final = { live = 2048, delete = 512, steps = 112 }
@@ -50,6 +51,7 @@ max_iter = 1000
 dir = "output/GW150914-open"
 ```
 
+The `type` setting selects Lightning and `backend` selects the hardware.
 Jim searches for an initial waveform, then runs two short pilot stages to improve the reference waveform for relative binning.
 Each pilot starts with 1,024 live points and replaces 512 at a time, using 28 moves per replacement.
 The final run uses 2,048 live points and 112 moves.

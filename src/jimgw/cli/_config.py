@@ -35,6 +35,8 @@ from jimgw.samplers.config import SamplerConfig
 
 logger = logging.getLogger(__name__)
 
+LightningSamplerType = Literal["lightning", "aligned"]
+
 
 # ----------------------------------------------------------------------
 # Data section

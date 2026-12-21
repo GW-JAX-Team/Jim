@@ -14,7 +14,7 @@ from zipfile import BadZipFile
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, model_validator
 
-from jimgw.cli._config import GWOSCDataConfig
+from jimgw.cli._config import GWOSCDataConfig, LightningSamplerType
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +71,7 @@ class _Stage(_Section):
 
 
 class _Sampler(_Section):
-    type: Literal["aligned"]
+    type: LightningSamplerType
     backend: Literal["cpu", "cuda"]
     pilot: _Stage
     final: _Stage
@@ -374,7 +374,10 @@ def run_aligned(cfg: AlignedConfig, config: Path, *, check: bool) -> str:
         raise FileExistsError(
             f"Output directory already exists: {dest}. Choose a new output.dir."
         )
-    label = f"{cfg.waveform.approximant} on {', '.join(cfg.data.detectors)} ({cfg.sampler.backend})"
+    label = (
+        f"{cfg.sampler.type} with {cfg.waveform.approximant} "
+        f"on {', '.join(cfg.data.detectors)} ({cfg.sampler.backend})"
+    )
     if isinstance(cfg.data, _OpenData):
         label += " using GWOSC with identity calibration"
         if check:

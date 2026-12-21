@@ -3,13 +3,13 @@ import subprocess
 import tomllib
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Literal, Optional, get_args
 
 import typer
 from pydantic import ValidationError
 
 from jimgw._logging import LOG_FORMAT
-from jimgw.cli._config import PipelineConfig
+from jimgw.cli._config import LightningSamplerType, PipelineConfig
 
 logger = logging.getLogger(__name__)
 
@@ -150,12 +150,14 @@ def run(
     logger.info("Loaded config from %s", config)
 
     sampler = raw.get("sampler")
-    if isinstance(sampler, dict) and sampler.get("type") == "aligned":
+    if isinstance(sampler, dict) and sampler.get("type") in get_args(
+        LightningSamplerType
+    ):
         from jimgw.cli._aligned import AlignedConfig, run_aligned
 
         try:
             aligned = AlignedConfig.model_validate(raw)
-            _log_versions("aligned")
+            _log_versions(aligned.sampler.type)
             typer.echo(run_aligned(aligned, config, check=check))
         except (
             ValueError,

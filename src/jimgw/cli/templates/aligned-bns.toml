@@ -22,7 +22,7 @@ ra = 3.44616
 dec = -0.408084
 
 [sampler]
-type = "aligned"
+type = "lightning"
 backend = "cuda"
 pilot = { live = 1024, delete = 512, steps = 28 }
 final = { live = 2048, delete = 1024, steps = 112 }

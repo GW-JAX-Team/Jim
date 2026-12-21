@@ -24,7 +24,9 @@ jim-run [CONFIG] [OPTIONS]
 
 For a worked example, follow the [aligned CLI tutorial](../tutorials/aligned_cli.md).
 
-Use the aligned sampler for a template search, pilot runs, dense refits, a final nested sampling run and dense reweighting in one command.
+Use Lightning for a template search, pilot runs, dense refits, a final nested sampling run and dense reweighting in one command.
+Set `type = "lightning"` in `[sampler]` to select this aligned-spin pipeline.
+Jim also accepts `type = "aligned"` as an alias.
 The standard sampler configurations remain available.
 
 ### Start with open data
@@ -101,7 +103,7 @@ See the [native kernel limits](likelihood.md#native-walk-and-stage-limits).
 
 ### Choose the prior and schedule
 
-The aligned profiles use a distinct TOML schema selected by `sampler.type = "aligned"`.
+The three aligned-spin profiles generate Lightning configurations with a dedicated prior and sampling schedule.
 Set detector-frame chirp mass limits `M_c` in solar masses, minimum mass ratio `q_min`, maximum spin magnitude `a_max`, distance limits `d_L` in $\mathrm{Mpc}$ and geocentric time offsets `t_c` in seconds from the trigger.
 The mass prior is uniform in component masses within the configured support.
 The distance density scales as the square of the luminosity distance.

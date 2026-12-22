@@ -1668,9 +1668,18 @@ class TestHeterodynedTransientLikelihoodFD:
 
     @pytest.mark.parametrize("different_reference", [False, True])
     def test_rejects_unsupported_singleton_waveform_grid(
-        self, detectors_and_waveform, different_reference
+        self, detectors_and_waveform, different_reference, monkeypatch
     ):
         ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
+        evaluate = type(waveform).__call__
+
+        def without_singleton_grids(self, frequencies, params):
+            strain = evaluate(self, frequencies, params)
+            if len(frequencies) == 1:
+                strain = {key: value * jnp.nan for key, value in strain.items()}
+            return strain
+
+        monkeypatch.setattr(type(waveform), "__call__", without_singleton_grids)
 
         def reference(frequencies, params):
             values = jnp.ones_like(frequencies, dtype=jnp.complex128)

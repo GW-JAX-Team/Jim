@@ -230,7 +230,7 @@ jim = Jim(
 
 The cache-capable likelihood requires blocks to form an exact partition of the sampling parameters.
 A block that contains any waveform dependency refreshes the cache, so mixed blocks are safe but may be less efficient.
-Parameters that are analytically marginalised must not appear in the blocks — for example, the `["t_c"]` block above assumes `time_marginalization` is disabled; see [`examples/GW170817_SwiG.py`](https://github.com/GW-JAX-Team/Jim/blob/main/examples/GW170817_SwiG.py) for a run with time and phase marginalisation enabled, where the `t_c` and `phase_c` blocks are dropped entirely.
+Parameters that are marginalised must not appear in the blocks — for example, the `["t_c"]` block above assumes no `TimeMarginalization`; see [`examples/GW170817_SwiG.py`](https://github.com/GW-JAX-Team/Jim/blob/main/examples/GW170817_SwiG.py) for a run with time and phase marginalisation enabled, where the `t_c` and `phase_c` blocks are dropped entirely.
 
 Key parameters:
 

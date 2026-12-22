@@ -22,7 +22,7 @@ Whitened data (`Detector.whitened_frequency_domain_data` and `whitened_time_doma
 
 ## Time marginalisation
 
-With `time_marginalization`, the likelihood is averaged over a uniform prior on $t_c$ in `tc_range`.
+With `TimeMarginalization`, the likelihood is averaged over a uniform prior on $t_c$ in `tc_range`.
 The integral is a sum over cells $k$ of width $\Delta t_k$:
 
 $$\ln \bar L = \ln \left[\frac{1}{W}\sum_k L(t_k)\,\Delta t_k\right],$$

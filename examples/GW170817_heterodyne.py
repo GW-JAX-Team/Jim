@@ -26,6 +26,7 @@ from jimgw.core.single_event.helpers import (
     get_default_sample_transforms,
 )
 from jimgw.core.single_event.likelihood import HeterodynedTransientLikelihoodFD
+from jimgw.core.single_event.marginalization import PhaseMarginalization
 from jimgw.core.single_event.waveform import RippleIMRPhenomXAS_NRTidalv3
 from jimgw.samplers.config import FlowMCConfig
 
@@ -109,7 +110,7 @@ likelihood = HeterodynedTransientLikelihoodFD(
     f_max=fmax,
     prior=prior,
     likelihood_transforms=likelihood_transforms,
-    phase_marginalization=True,
+    marginalizations=[PhaseMarginalization()],
 )
 
 prior = CombinePrior([p for p in prior.base_prior if p.parameter_names[0] != "phase_c"])

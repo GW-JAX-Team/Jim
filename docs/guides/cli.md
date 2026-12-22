@@ -279,10 +279,14 @@ The CLI auto-infers transforms for all other cases and declares the angles that 
 | `f_max` | float | — | Upper frequency cutoff in Hz |
 | `fixed_parameters` | dict[str, float] | `{}` | Parameters held fixed at these values and excluded from sampling |
 | `phase_marginalization` | bool | `false` | Analytically marginalise over coalescence phase |
-| `time_marginalization` | table | — | Optional — Analytically marginalise over coalescence time (see below) |
-| `distance_marginalization` | table | — | Optional — Analytically marginalise over luminosity distance (see below) |
+| `time_marginalization` | table | — | Optional — Numerically marginalise over coalescence time (see below) |
+| `distance_marginalization` | table | — | Optional — Numerically marginalise over luminosity distance (see below) |
 | `heterodyne` | table | — | Optional — Use the relative-binning likelihood (see below) |
 | `multiband` | table | — | Optional — Use the multi-banded likelihood (see below) |
+
+The marginalisations can be combined, except time with distance, which would be too slow.
+The likelihood with `heterodyne` supports phase and distance marginalisation, and the one with `multiband` supports none.
+A marginalised parameter must not appear in `[prior]` or `fixed_parameters`.
 
 ### `[likelihood.time_marginalization]`
 

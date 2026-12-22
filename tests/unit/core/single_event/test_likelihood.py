@@ -8,7 +8,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.scipy.special import logsumexp
-from pydantic import ValidationError
 
 from jimgw.core.constants import EARTH_RADIUS_LIGHT_S
 from jimgw.core.jim import Jim
@@ -28,9 +27,10 @@ from jimgw.core.single_event.likelihood import (
     TransientLikelihoodFD,
     ZeroLikelihood,
 )
-from jimgw.core.single_event.marginalization_config import (
-    DistanceMargConfig,
-    TimeMargConfig,
+from jimgw.core.single_event.marginalization import (
+    DistanceMarginalization,
+    PhaseMarginalization,
+    TimeMarginalization,
 )
 from jimgw.core.single_event.time_utils import (
     greenwich_mean_sidereal_time as compute_gmst,
@@ -213,7 +213,7 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         params = example_params()
         cache = likelihood.generate_waveform(params)
@@ -260,8 +260,10 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            phase_marginalization=True,
-            distance_marginalization={"distance_prior": self.make_d_L_prior()},
+            marginalizations=[
+                PhaseMarginalization(),
+                DistanceMarginalization(distance_prior=self.make_d_L_prior()),
+            ],
         )
         blocks = [
             ["M_c", "q"],
@@ -296,8 +298,10 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            phase_marginalization=True,
-            time_marginalization={"tc_range": (-0.03, 0.03)},
+            marginalizations=[
+                PhaseMarginalization(),
+                TimeMarginalization((-0.03, 0.03)),
+            ],
         )
         prior = CombinePrior(
             [
@@ -339,8 +343,10 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            phase_marginalization=True,
-            distance_marginalization={"distance_prior": self.make_d_L_prior()},
+            marginalizations=[
+                PhaseMarginalization(),
+                DistanceMarginalization(distance_prior=self.make_d_L_prior()),
+            ],
         )
         blocks = [
             ["M_c", "q"],
@@ -461,11 +467,10 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            time_marginalization={},
+            marginalizations=[TimeMarginalization()],
         )
         assert isinstance(likelihood, TransientLikelihoodFD)
-        assert hasattr(likelihood, "tc_range")
-        assert likelihood.tc_range == (-0.1, 0.1)
+        assert likelihood.marginalization.components[0].tc_range == (-0.1, 0.1)
 
     def test_time_marg_custom_tc_range(self, detectors_and_waveform):
         ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
@@ -475,9 +480,9 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            time_marginalization={"tc_range": custom_range},
+            marginalizations=[TimeMarginalization(custom_range)],
         )
-        assert likelihood.tc_range == custom_range
+        assert likelihood.marginalization.components[0].tc_range == custom_range
 
     @pytest.mark.parametrize("phase", [False, True])
     def test_time_reduction_matches_dense_quadrature(self, phase):
@@ -512,16 +517,20 @@ class TestTransientLikelihoodFD:
         ifo.set_psd(PowerSpectrum(jnp.ones_like(frequencies), frequencies))
 
         tc_range = (-0.02, 0.024)
+        phase_marginalization = [PhaseMarginalization()] if phase else []
         likelihood = TransientLikelihoodFD(
             [ifo],
             waveform,
             f_min=f_min,
             f_max=f_max,
-            phase_marginalization=phase,
-            time_marginalization={"tc_range": tc_range},
+            marginalizations=[TimeMarginalization(tc_range), *phase_marginalization],
         )
         direct = TransientLikelihoodFD(
-            [ifo], waveform, f_min=f_min, f_max=f_max, phase_marginalization=phase
+            [ifo],
+            waveform,
+            f_min=f_min,
+            f_max=f_max,
+            marginalizations=phase_marginalization,
         )
         evaluate_times = jax.jit(
             jax.vmap(lambda tc: direct.evaluate({**params, "t_c": tc}))
@@ -553,7 +562,10 @@ class TestTransientLikelihoodFD:
             template_params,
         )
         correlation = 4 * df * template * jnp.conj(strain[band])
-        reduce = likelihood._reduce_phase_time if phase else likelihood._reduce_time
+
+        def reduce(correlation):
+            return likelihood.marginalization.marginalize(correlation, jnp.zeros(()))
+
         assert jnp.all(jnp.isfinite(jax.grad(reduce)(correlation)))
 
         def at_distance(d_L):
@@ -584,23 +596,24 @@ class TestTransientLikelihoodFD:
             lambda frequencies, params: {},
             f_min=1.0,
             f_max=8.0,
-            time_marginalization=True,
+            marginalizations=[TimeMarginalization()],
         )
         indices = jnp.rint(likelihood.frequencies * likelihood.duration).astype(
             jnp.int64
         )
         assert len(jnp.unique(indices)) < len(indices)
-        assert not isinstance(likelihood._time_bins, slice)
+        (marginalization,) = likelihood.marginalization.components
+        assert not isinstance(marginalization._bins, slice)
         correlation = jnp.arange(len(indices)) + 0.1j
-        padding = likelihood._time_padding
-        grid = jnp.arange(likelihood._time_cells + 2 * padding) + 0.5 - padding
-        times = likelihood.tc_range[0] + likelihood._time_spacing * grid
+        padding = marginalization._padding
+        grid = jnp.arange(marginalization._cells + 2 * padding) + 0.5 - padding
+        times = marginalization.tc_range[0] + marginalization._spacing * grid
         expected = (
             jnp.exp(-2j * jnp.pi * likelihood.df * times[:, None] * indices)
             @ correlation
         )
         assert jnp.allclose(
-            jax.jit(likelihood._time_grid_inner_product)(correlation),
+            jax.jit(marginalization._inner_product_on_start_grid)(correlation),
             expected,
             rtol=1e-12,
             atol=1e-10,
@@ -614,7 +627,7 @@ class TestTransientLikelihoodFD:
                 waveform=waveform,
                 f_min=fmin,
                 f_max=fmax,
-                time_marginalization={},
+                marginalizations=[TimeMarginalization()],
                 fixed_parameters={"t_c": 0.0},
             )
 
@@ -625,7 +638,7 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            time_marginalization={},
+            marginalizations=[TimeMarginalization()],
         )
         assert jnp.isfinite(likelihood.evaluate(example_params()))
 
@@ -636,7 +649,7 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            time_marginalization={},
+            marginalizations=[TimeMarginalization()],
         )
         params = example_params()
         assert jnp.allclose(
@@ -650,7 +663,7 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min={"H1": fmin, "L1": fmin + 1.0},
             f_max=fmax,
-            time_marginalization={},
+            marginalizations=[TimeMarginalization()],
         )
         assert jnp.isfinite(likelihood.evaluate(example_params()))
 
@@ -703,7 +716,7 @@ class TestTransientLikelihoodFD:
             waveform,
             f_min=f_min,
             f_max=f_max,
-            time_marginalization={"tc_range": tc_range},
+            marginalizations=[TimeMarginalization(tc_range)],
         )
         params = {**example_params(), "d_L": 1.0}
         evaluate_times = jax.jit(
@@ -744,7 +757,7 @@ class TestTransientLikelihoodFD:
                 waveform,
                 f_min=fmin,
                 f_max=fmax,
-                time_marginalization={"tc_range": tc_range},
+                marginalizations=[TimeMarginalization(tc_range)],
             )
 
     # ------------------------------------------------------------------
@@ -759,7 +772,7 @@ class TestTransientLikelihoodFD:
                 waveform=waveform,
                 f_min=fmin,
                 f_max=fmax,
-                phase_marginalization=True,
+                marginalizations=[PhaseMarginalization()],
                 fixed_parameters={"phase_c": 0.0},
             )
 
@@ -770,7 +783,7 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         assert jnp.isfinite(likelihood.evaluate(example_params()))
 
@@ -781,7 +794,7 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         params = example_params()
         assert jnp.allclose(
@@ -795,7 +808,7 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min={"H1": fmin, "L1": fmin + 1.0},
             f_max=fmax,
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         assert jnp.isfinite(likelihood.evaluate(example_params()))
 
@@ -807,7 +820,7 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         base = TransientLikelihoodFD(
             detectors=ifos, waveform=waveform, f_min=fmin, f_max=fmax
@@ -829,8 +842,7 @@ class TestTransientLikelihoodFD:
                 waveform=waveform,
                 f_min=fmin,
                 f_max=fmax,
-                time_marginalization={},
-                phase_marginalization=True,
+                marginalizations=[TimeMarginalization(), PhaseMarginalization()],
                 fixed_parameters={"phase_c": 0.0},
             )
 
@@ -842,8 +854,7 @@ class TestTransientLikelihoodFD:
                 waveform=waveform,
                 f_min=fmin,
                 f_max=fmax,
-                time_marginalization={},
-                phase_marginalization=True,
+                marginalizations=[TimeMarginalization(), PhaseMarginalization()],
                 fixed_parameters={"t_c": 0.0},
             )
 
@@ -854,8 +865,7 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            time_marginalization={},
-            phase_marginalization=True,
+            marginalizations=[TimeMarginalization(), PhaseMarginalization()],
         )
         assert jnp.isfinite(likelihood.evaluate(example_params()))
 
@@ -866,8 +876,7 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            time_marginalization={},
-            phase_marginalization=True,
+            marginalizations=[TimeMarginalization(), PhaseMarginalization()],
         )
         params = example_params()
         assert jnp.allclose(
@@ -881,22 +890,13 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min={"H1": fmin, "L1": fmin + 1.0},
             f_max=fmax,
-            time_marginalization={},
-            phase_marginalization=True,
+            marginalizations=[TimeMarginalization(), PhaseMarginalization()],
         )
         assert jnp.isfinite(likelihood.evaluate(example_params()))
 
     # ------------------------------------------------------------------
     # Distance marginalization
     # ------------------------------------------------------------------
-
-    def test_dist_marg_no_prior_raises(self):
-        from pydantic import ValidationError
-
-        from jimgw.core.single_event.likelihood import DistanceMargConfig
-
-        with pytest.raises(ValidationError):
-            DistanceMargConfig()  # type: ignore[call-arg]
 
     def test_dist_marg_fixed_d_L_raises(self, detectors_and_waveform):
         ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
@@ -906,7 +906,9 @@ class TestTransientLikelihoodFD:
                 waveform=waveform,
                 f_min=fmin,
                 f_max=fmax,
-                distance_marginalization={"distance_prior": self.make_d_L_prior()},
+                marginalizations=[
+                    DistanceMarginalization(distance_prior=self.make_d_L_prior())
+                ],
                 fixed_parameters={"d_L": 400.0},
             )
 
@@ -920,39 +922,43 @@ class TestTransientLikelihoodFD:
                 waveform=waveform,
                 f_min=fmin,
                 f_max=fmax,
-                distance_marginalization={
-                    "distance_prior": UniformPrior(
-                        xmin=10.0, xmax=100.0, parameter_names=["M_c"]
+                marginalizations=[
+                    DistanceMarginalization(
+                        distance_prior=UniformPrior(
+                            xmin=10.0, xmax=100.0, parameter_names=["M_c"]
+                        )
                     )
-                },
+                ],
             )
 
     def test_dist_marg_n_dist_points_raises(self, detectors_and_waveform):
         ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
-        with pytest.raises(ValueError, match="greater than or equal to 2"):
+        with pytest.raises(ValueError, match="must be at least 2"):
             TransientLikelihoodFD(
                 detectors=ifos,
                 waveform=waveform,
                 f_min=fmin,
                 f_max=fmax,
-                distance_marginalization={
-                    "distance_prior": self.make_d_L_prior(),
-                    "n_dist_points": 1,
-                },
+                marginalizations=[
+                    DistanceMarginalization(
+                        distance_prior=self.make_d_L_prior(), n_dist_points=1
+                    )
+                ],
             )
 
     def test_dist_marg_negative_ref_dist_raises(self, detectors_and_waveform):
         ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
-        with pytest.raises(ValueError, match="greater than 0"):
+        with pytest.raises(ValueError, match="ref_dist must be finite and positive"):
             TransientLikelihoodFD(
                 detectors=ifos,
                 waveform=waveform,
                 f_min=fmin,
                 f_max=fmax,
-                distance_marginalization={
-                    "distance_prior": self.make_d_L_prior(),
-                    "ref_dist": -100.0,
-                },
+                marginalizations=[
+                    DistanceMarginalization(
+                        distance_prior=self.make_d_L_prior(), ref_dist=-100.0
+                    )
+                ],
             )
 
     def test_dist_marg_power_law_prior(self, detectors_and_waveform):
@@ -962,7 +968,9 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            distance_marginalization={"distance_prior": self.make_d_L_prior()},
+            marginalizations=[
+                DistanceMarginalization(distance_prior=self.make_d_L_prior())
+            ],
         )
         assert isinstance(likelihood, TransientLikelihoodFD)
 
@@ -973,11 +981,13 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            distance_marginalization={
-                "distance_prior": UniformPrior(
-                    xmin=100.0, xmax=5000.0, parameter_names=["d_L"]
+            marginalizations=[
+                DistanceMarginalization(
+                    distance_prior=UniformPrior(
+                        xmin=100.0, xmax=5000.0, parameter_names=["d_L"]
+                    )
                 )
-            },
+            ],
         )
         assert isinstance(likelihood, TransientLikelihoodFD)
 
@@ -989,11 +999,16 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            distance_marginalization={
-                "distance_prior": self.make_d_L_prior(xmin=200.0, xmax=1000.0)
-            },
+            marginalizations=[
+                DistanceMarginalization(
+                    distance_prior=self.make_d_L_prior(xmin=200.0, xmax=1000.0)
+                )
+            ],
         )
-        assert jnp.isclose(likelihood.ref_dist, (200.0 + 1000.0) / 2.0)
+        assert jnp.isclose(
+            likelihood.marginalization.components[0].reference_parameters["d_L"],
+            (200.0 + 1000.0) / 2.0,
+        )
 
     def test_dist_marg_custom_ref_dist(self, detectors_and_waveform):
         ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
@@ -1002,12 +1017,15 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            distance_marginalization={
-                "distance_prior": self.make_d_L_prior(),
-                "ref_dist": 500.0,
-            },
+            marginalizations=[
+                DistanceMarginalization(
+                    distance_prior=self.make_d_L_prior(), ref_dist=500.0
+                )
+            ],
         )
-        assert jnp.isclose(likelihood.ref_dist, 500.0)
+        assert jnp.isclose(
+            likelihood.marginalization.components[0].reference_parameters["d_L"], 500.0
+        )
 
     def test_dist_marg_log_weights_normalized(self, detectors_and_waveform):
         from jax.scipy.special import logsumexp
@@ -1018,9 +1036,15 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            distance_marginalization={"distance_prior": self.make_d_L_prior()},
+            marginalizations=[
+                DistanceMarginalization(distance_prior=self.make_d_L_prior())
+            ],
         )
-        assert jnp.isclose(logsumexp(likelihood.log_weights), 0.0, atol=1e-5)
+        assert jnp.isclose(
+            logsumexp(likelihood.marginalization.components[0]._log_weights),
+            0.0,
+            atol=1e-5,
+        )
 
     def test_dist_marg_evaluation(self, detectors_and_waveform):
         ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
@@ -1029,7 +1053,9 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            distance_marginalization={"distance_prior": self.make_d_L_prior()},
+            marginalizations=[
+                DistanceMarginalization(distance_prior=self.make_d_L_prior())
+            ],
         )
         result = likelihood.evaluate(self.params_without_d_L())
         assert jnp.isfinite(result)
@@ -1041,7 +1067,9 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            distance_marginalization={"distance_prior": self.make_d_L_prior()},
+            marginalizations=[
+                DistanceMarginalization(distance_prior=self.make_d_L_prior())
+            ],
         )
         params = self.params_without_d_L()
         result = likelihood.evaluate(params)
@@ -1057,12 +1085,16 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            distance_marginalization={
-                "distance_prior": UniformPrior(
-                    xmin=true_d_L - 1.0, xmax=true_d_L + 1.0, parameter_names=["d_L"]
-                ),
-                "ref_dist": true_d_L,
-            },
+            marginalizations=[
+                DistanceMarginalization(
+                    distance_prior=UniformPrior(
+                        xmin=true_d_L - 1.0,
+                        xmax=true_d_L + 1.0,
+                        parameter_names=["d_L"],
+                    ),
+                    ref_dist=true_d_L,
+                )
+            ],
         )
         base = TransientLikelihoodFD(
             detectors=ifos, waveform=waveform, f_min=fmin, f_max=fmax
@@ -1079,7 +1111,9 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min={"H1": fmin, "L1": fmin + 1.0},
             f_max=fmax,
-            distance_marginalization={"distance_prior": self.make_d_L_prior()},
+            marginalizations=[
+                DistanceMarginalization(distance_prior=self.make_d_L_prior())
+            ],
         )
         assert jnp.isfinite(likelihood.evaluate(self.params_without_d_L()))
 
@@ -1095,8 +1129,10 @@ class TestTransientLikelihoodFD:
                 waveform=waveform,
                 f_min=fmin,
                 f_max=fmax,
-                phase_marginalization=True,
-                distance_marginalization={"distance_prior": self.make_d_L_prior()},
+                marginalizations=[
+                    PhaseMarginalization(),
+                    DistanceMarginalization(distance_prior=self.make_d_L_prior()),
+                ],
                 fixed_parameters={"phase_c": 0.0},
             )
 
@@ -1108,8 +1144,10 @@ class TestTransientLikelihoodFD:
                 waveform=waveform,
                 f_min=fmin,
                 f_max=fmax,
-                phase_marginalization=True,
-                distance_marginalization={"distance_prior": self.make_d_L_prior()},
+                marginalizations=[
+                    PhaseMarginalization(),
+                    DistanceMarginalization(distance_prior=self.make_d_L_prior()),
+                ],
                 fixed_parameters={"d_L": 400.0},
             )
 
@@ -1120,8 +1158,10 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            phase_marginalization=True,
-            distance_marginalization={"distance_prior": self.make_d_L_prior()},
+            marginalizations=[
+                PhaseMarginalization(),
+                DistanceMarginalization(distance_prior=self.make_d_L_prior()),
+            ],
         )
         result = likelihood.evaluate(self.params_without_d_L_phase())
         assert jnp.isfinite(result)
@@ -1133,8 +1173,10 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            phase_marginalization=True,
-            distance_marginalization={"distance_prior": self.make_d_L_prior()},
+            marginalizations=[
+                PhaseMarginalization(),
+                DistanceMarginalization(distance_prior=self.make_d_L_prior()),
+            ],
         )
         params = self.params_without_d_L_phase()
         result = likelihood.evaluate(params)
@@ -1150,18 +1192,24 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            phase_marginalization=True,
-            distance_marginalization={"distance_prior": d_prior},
+            marginalizations=[
+                PhaseMarginalization(),
+                DistanceMarginalization(distance_prior=d_prior),
+            ],
         )
         d = TransientLikelihoodFD(
             detectors=ifos,
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            distance_marginalization={
-                "distance_prior": d_prior,
-                "ref_dist": pd.ref_dist,
-            },
+            marginalizations=[
+                DistanceMarginalization(
+                    distance_prior=d_prior,
+                    ref_dist=pd.marginalization.components[0].reference_parameters[
+                        "d_L"
+                    ],
+                )
+            ],
         )
         params = self.params_without_d_L_phase()
         pd_result = pd.evaluate(params)
@@ -1176,8 +1224,10 @@ class TestTransientLikelihoodFD:
             waveform=waveform,
             f_min={"H1": fmin, "L1": fmin + 1.0},
             f_max=fmax,
-            phase_marginalization=True,
-            distance_marginalization={"distance_prior": self.make_d_L_prior()},
+            marginalizations=[
+                PhaseMarginalization(),
+                DistanceMarginalization(distance_prior=self.make_d_L_prior()),
+            ],
         )
         assert jnp.isfinite(likelihood.evaluate(self.params_without_d_L_phase()))
 
@@ -1474,7 +1524,7 @@ class TestHeterodynedTransientLikelihoodFD:
             n_bins=32,
             reference_parameters=example_params(),
             reference_waveform=reference_waveform,
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         assert likelihood.freq_grid_low[0] >= 80.0
         assert likelihood.freq_grid_high[-1] <= 600.0
@@ -1859,7 +1909,7 @@ class TestHeterodynedTransientLikelihoodFD:
             f_max=fmax,
             n_bins=32,
             reference_parameters=example_params(),
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         blocks = [
             ["M_c", "q"],
@@ -2384,7 +2434,7 @@ class TestHeterodynedTransientLikelihoodFD:
                 f_min=fmin,
                 f_max=fmax,
                 reference_parameters=example_params(),
-                phase_marginalization=True,
+                marginalizations=[PhaseMarginalization()],
                 fixed_parameters={"phase_c": 0.0},
             )
 
@@ -2396,7 +2446,7 @@ class TestHeterodynedTransientLikelihoodFD:
                 waveform=waveform,
                 f_min=fmin,
                 f_max=fmax,
-                phase_marginalization=True,
+                marginalizations=[PhaseMarginalization()],
             )
 
     def test_phase_marg_evaluation(self, detectors_and_waveform):
@@ -2407,7 +2457,7 @@ class TestHeterodynedTransientLikelihoodFD:
             f_min=fmin,
             f_max=fmax,
             reference_parameters=example_params(),
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         assert isinstance(likelihood, HeterodynedTransientLikelihoodFD)
         assert jnp.isfinite(likelihood.evaluate(example_params()))
@@ -2420,7 +2470,7 @@ class TestHeterodynedTransientLikelihoodFD:
             f_min=fmin,
             f_max=fmax,
             reference_parameters=example_params(),
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         params = example_params()
         assert jnp.allclose(
@@ -2435,7 +2485,7 @@ class TestHeterodynedTransientLikelihoodFD:
             f_min={"H1": fmin, "L1": fmin + 1.0},
             f_max=fmax,
             reference_parameters=example_params(),
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         assert jnp.isfinite(likelihood.evaluate(example_params()))
 
@@ -2448,7 +2498,7 @@ class TestHeterodynedTransientLikelihoodFD:
             waveform=waveform,
             f_min=fmin,
             f_max=fmax,
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         het_phase_likelihood = HeterodynedTransientLikelihoodFD(
             detectors=ifos,
@@ -2456,13 +2506,35 @@ class TestHeterodynedTransientLikelihoodFD:
             f_min=fmin,
             f_max=fmax,
             reference_parameters=ref_params,
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         params = example_params()
         het_result = het_phase_likelihood.evaluate(params)
         phase_result = phase_likelihood.evaluate(params)
         assert jnp.isfinite(het_result)
         assert jnp.allclose(het_result, phase_result, atol=1e-1)
+
+    @pytest.mark.parametrize("phase", [False, True])
+    def test_dist_marg_matches_the_full_likelihood(self, detectors_and_waveform, phase):
+        ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
+        distance = DistanceMarginalization(UniformPrior(100.0, 1000.0, ["d_L"]))
+        marginalizations = [distance, PhaseMarginalization()] if phase else [distance]
+        full = TransientLikelihoodFD(
+            ifos, waveform, f_min=fmin, f_max=fmax, marginalizations=marginalizations
+        )
+        heterodyned = HeterodynedTransientLikelihoodFD(
+            ifos,
+            waveform,
+            f_min=fmin,
+            f_max=fmax,
+            reference_parameters=example_params(),
+            marginalizations=marginalizations,
+        )
+        params = {**example_params(), "M_c": 30.05}
+        del params["d_L"]
+        value, gradient = jax.value_and_grad(heterodyned.evaluate)(params)
+        assert value == pytest.approx(float(full.evaluate(params)), abs=1e-1)
+        assert_all_finite(jnp.stack(list(gradient.values())))
 
     # ------------------------------------------------------------------
     # Callable fixed parameters
@@ -3062,10 +3134,18 @@ class TestLikelihoodFrequencyRange:
                 ifos, waveform, f_min=fmin, f_max=fmax
             ),
             "transient_time": lambda: TransientLikelihoodFD(
-                ifos, waveform, f_min=fmin, f_max=fmax, time_marginalization=True
+                ifos,
+                waveform,
+                f_min=fmin,
+                f_max=fmax,
+                marginalizations=[TimeMarginalization()],
             ),
             "transient_phase": lambda: TransientLikelihoodFD(
-                ifos, waveform, f_min=fmin, f_max=fmax, phase_marginalization=True
+                ifos,
+                waveform,
+                f_min=fmin,
+                f_max=fmax,
+                marginalizations=[PhaseMarginalization()],
             ),
             "heterodyne": lambda: HeterodynedTransientLikelihoodFD(
                 ifos, waveform, f_min=fmin, f_max=fmax, reference_parameters=params
@@ -3568,7 +3648,7 @@ class TestLikelihoodDetectors:
                 waveform,
                 f_min=fmin,
                 f_max=fmax,
-                time_marginalization={"tc_range": (0.0, 0.0)},
+                marginalizations=[TimeMarginalization((100.0, 101.0))],
             ),
             "reference": lambda: HeterodynedTransientLikelihoodFD(
                 ifos, waveform, f_min=fmin, f_max=fmax
@@ -3682,31 +3762,35 @@ def test_frequency_maps_reject_missing_and_unknown_detectors(
     assert all(not detector.is_frozen for detector in detectors)
 
 
-@pytest.mark.parametrize("bad", ["false", "true", 0, 1, [], ()])
-def test_phase_marginalization_rejects_wrong_types(likelihood_inputs, bad):
+def test_heterodyne_rejects_time_marginalization(likelihood_inputs):
     detectors, waveform = likelihood_inputs
-    with pytest.raises(ValueError, match="phase_marginalization must be"):
-        TransientLikelihoodFD(detectors, waveform, phase_marginalization=bad)
-    assert all(detector.is_frozen for detector in detectors)
+    with pytest.raises(ValueError, match="cannot be used with Heterodyned"):
+        HeterodynedTransientLikelihoodFD(
+            detectors, waveform, marginalizations=[TimeMarginalization()]
+        )
 
 
-@pytest.mark.parametrize("bad", ["false", 0, 1, [], TimeMargConfig()])
-def test_heterodyne_phase_marginalization_rejects_wrong_types(likelihood_inputs, bad):
-    detectors, waveform = likelihood_inputs
-    with pytest.raises(ValueError, match="phase_marginalization must be"):
-        HeterodynedTransientLikelihoodFD(detectors, waveform, phase_marginalization=bad)
-
-
-@pytest.mark.parametrize("option", ["time_marginalization", "phase_marginalization"])
-@pytest.mark.parametrize(
-    "value, enabled", [(None, False), (False, False), (True, True), ({}, True)]
-)
-def test_marginalization_valid_sentinels_remain_supported(
-    likelihood_inputs, option, value, enabled
+def test_time_and_distance_marginalization_cannot_be_combined(
+    likelihood_inputs,
 ):
     detectors, waveform = likelihood_inputs
-    likelihood = TransientLikelihoodFD(detectors, waveform, **{option: value})
-    assert getattr(likelihood, option) is enabled
+    distance = DistanceMarginalization(UniformPrior(1.0, 2.0, ["d_L"]))
+    with pytest.raises(
+        ValueError, match="cannot be used together, because it would be too slow"
+    ):
+        TransientLikelihoodFD(
+            detectors, waveform, marginalizations=[distance, TimeMarginalization()]
+        )
+
+
+def test_a_marginalization_can_be_shared_between_likelihoods(likelihood_inputs):
+    detectors, waveform = likelihood_inputs
+    shared = TimeMarginalization()
+    first = TransientLikelihoodFD(detectors, waveform, marginalizations=[shared])
+    kernel = first.marginalization.components[0]._kernel
+    TransientLikelihoodFD(detectors, waveform, f_max=30.0, marginalizations=[shared])
+    assert first.marginalization.components[0]._kernel is kernel
+    assert not hasattr(shared, "_kernel")
 
 
 @pytest.mark.parametrize("bad", [True, 2.0, 2.5, "2", 0, -1])
@@ -3780,16 +3864,16 @@ def test_multiband_highest_mode_requires_positive_integer(likelihood_inputs, bad
 
 @pytest.mark.parametrize("bad", [jnp.nan, jnp.inf, -jnp.inf])
 def test_distance_marginalization_reference_distance_must_be_finite(bad):
-    with pytest.raises(ValidationError):
-        DistanceMargConfig(distance_prior=UniformPrior(1.0, 2.0, ["d_L"]), ref_dist=bad)
+    with pytest.raises(ValueError, match="ref_dist must be finite and positive"):
+        DistanceMarginalization(UniformPrior(1.0, 2.0, ["d_L"]), ref_dist=bad)
 
 
 @pytest.mark.parametrize(
     "bounds", [(0.1, -0.1), (0.0, 0.0), (jnp.nan, 0.1), (-0.1, jnp.inf)]
 )
-def test_time_marginalization_config_requires_finite_increasing_bounds(bounds):
-    with pytest.raises(ValidationError):
-        TimeMargConfig(tc_range=bounds)
+def test_time_marginalization_requires_finite_increasing_bounds(bounds):
+    with pytest.raises(ValueError, match="finite, increasing bounds"):
+        TimeMarginalization(tc_range=bounds)
 
 
 def test_distance_marginalization_rejects_unbounded_distance_prior(likelihood_inputs):
@@ -3798,7 +3882,9 @@ def test_distance_marginalization_rejects_unbounded_distance_prior(likelihood_in
         TransientLikelihoodFD(
             detectors,
             waveform,
-            distance_marginalization={"distance_prior": _UnboundedDistancePrior()},
+            marginalizations=[
+                DistanceMarginalization(distance_prior=_UnboundedDistancePrior())
+            ],
         )
 
 
@@ -3844,23 +3930,26 @@ def test_distance_marginalization_rejects_invalid_grid_normalization(
         TransientLikelihoodFD(
             detectors,
             waveform,
-            distance_marginalization={
-                "distance_prior": _GridDistancePrior(bad),
-                "n_dist_points": 8,
-            },
+            marginalizations=[
+                DistanceMarginalization(
+                    distance_prior=_GridDistancePrior(bad), n_dist_points=8
+                )
+            ],
         )
 
 
 def test_distance_marginalization_requires_scalar_log_density(likelihood_inputs):
     detectors, waveform = likelihood_inputs
-    with pytest.raises(ValueError, match="real scalar log probability"):
+    with pytest.raises(ValueError, match="scalar log probability"):
         TransientLikelihoodFD(
             detectors,
             waveform,
-            distance_marginalization={
-                "distance_prior": _GridDistancePrior(0.0, use_vector=True),
-                "n_dist_points": 8,
-            },
+            marginalizations=[
+                DistanceMarginalization(
+                    distance_prior=_GridDistancePrior(0.0, use_vector=True),
+                    n_dist_points=8,
+                )
+            ],
         )
 
 
@@ -3871,13 +3960,17 @@ def test_distance_marginalization_allows_zero_density_on_part_of_grid(
     likelihood = TransientLikelihoodFD(
         detectors,
         waveform,
-        distance_marginalization={
-            "distance_prior": _GridDistancePrior(0.0, allow_holes=True),
-            "n_dist_points": 8,
-        },
+        marginalizations=[
+            DistanceMarginalization(
+                distance_prior=_GridDistancePrior(0.0, allow_holes=True),
+                n_dist_points=8,
+            )
+        ],
     )
-    assert jnp.isclose(jnp.exp(likelihood.log_weights).sum(), 1.0)
-    assert jnp.any(jnp.isneginf(likelihood.log_weights))
+    assert jnp.isclose(
+        jnp.exp(likelihood.marginalization.components[0]._log_weights).sum(), 1.0
+    )
+    assert jnp.any(jnp.isneginf(likelihood.marginalization.components[0]._log_weights))
 
 
 @pytest.mark.parametrize("log_density", [-1e300, 1e300])
@@ -3888,14 +3981,19 @@ def test_distance_grid_normalization_handles_large_common_log_density(
     likelihood = TransientLikelihoodFD(
         detectors,
         waveform,
-        distance_marginalization={
-            "distance_prior": _GridDistancePrior(log_density),
-            "n_dist_points": 8,
-        },
+        marginalizations=[
+            DistanceMarginalization(
+                distance_prior=_GridDistancePrior(log_density), n_dist_points=8
+            )
+        ],
     )
-    assert jnp.allclose(jnp.exp(likelihood.log_weights), jnp.full(8, 1 / 8))
+    assert jnp.allclose(
+        jnp.exp(likelihood.marginalization.components[0]._log_weights),
+        jnp.full(8, 1 / 8),
+    )
     assert jnp.isclose(
-        likelihood._reduce_distance(jnp.asarray(0.0), jnp.asarray(0.0)), 0.0
+        likelihood.marginalization.marginalize(jnp.asarray(0j), jnp.asarray(0.0)),
+        0.0,
     )
 
 
@@ -4050,7 +4148,10 @@ class TestGroundBased3GDetectors:
             return TransientLikelihoodFD(dets, waveform, **common)
         if kind == "time":
             return TransientLikelihoodFD(
-                dets, waveform, time_marginalization={"tc_range": (-0.1, 0.1)}, **common
+                dets,
+                waveform,
+                marginalizations=[TimeMarginalization((-0.1, 0.1))],
+                **common,
             )
         if kind == "heterodyne":
             return HeterodynedTransientLikelihoodFD(
@@ -4158,7 +4259,7 @@ class TestMarginalizationAssumptions:
             make_waveform(f_ref=20.0),
             f_min=fmin,
             f_max=fmax,
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         assert f"has {reason}, so the marginalized likelihood may be inaccurate" in (
             warnings()
@@ -4169,9 +4270,13 @@ class TestMarginalizationAssumptions:
     ):
         ifos, waveform, fmin, fmax, _gps = detectors_and_waveform
         TransientLikelihoodFD(
-            ifos, waveform, f_min=fmin, f_max=fmax, phase_marginalization=True
+            ifos,
+            waveform,
+            f_min=fmin,
+            f_max=fmax,
+            marginalizations=[PhaseMarginalization()],
         )
-        assert "phase_marginalization assumes" not in warnings()
+        assert "PhaseMarginalization assumes" not in warnings()
 
     def test_the_warning_needs_phase_marginalization(
         self, detectors_and_waveform, warnings
@@ -4180,7 +4285,7 @@ class TestMarginalizationAssumptions:
         TransientLikelihoodFD(
             ifos, RippleIMRPhenomHM(f_ref=20.0), f_min=fmin, f_max=fmax
         )
-        assert "phase_marginalization assumes" not in warnings()
+        assert "PhaseMarginalization assumes" not in warnings()
 
     @pytest.mark.slow
     def test_the_heterodyned_likelihood_warns_too(
@@ -4193,7 +4298,7 @@ class TestMarginalizationAssumptions:
             f_min=fmin,
             f_max=fmax,
             reference_parameters=example_params(),
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
         assert "has modes up to m = 4" in warnings()
 
@@ -4208,7 +4313,7 @@ class TestMarginalizationAssumptions:
             waveform,
             f_min=fmin,
             f_max=fmax,
-            time_marginalization={"tc_range": (-duration, duration)},
+            marginalizations=[TimeMarginalization((-duration, duration))],
         )
         assert "extends beyond the time span of the data" in warnings()
         assert "may be inaccurate" in warnings()
@@ -4222,6 +4327,6 @@ class TestMarginalizationAssumptions:
             waveform,
             f_min=fmin,
             f_max=fmax,
-            time_marginalization={"tc_range": (-0.1, 0.1)},
+            marginalizations=[TimeMarginalization((-0.1, 0.1))],
         )
         assert "extends beyond the time span" not in warnings()

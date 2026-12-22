@@ -5,9 +5,9 @@ All likelihood classes are tested:
     Jim class                                              bilby equivalent
     ─────────────────────────────────────────────────────  ────────────────────────────────────────────────────────────
     TransientLikelihoodFD                                  GravitationalWaveTransient (no marginalization)
-    TransientLikelihoodFD(phase_marginalization=True)      GravitationalWaveTransient (phase_marginalization=True)
-    TransientLikelihoodFD(time_marginalization={})         GravitationalWaveTransient (time quadrature)
-    TransientLikelihoodFD(distance_marginalization={...})  GravitationalWaveTransient (distance_marginalization=True)
+    TransientLikelihoodFD([PhaseMarginalization()])        GravitationalWaveTransient (phase_marginalization=True)
+    TransientLikelihoodFD([TimeMarginalization()])         GravitationalWaveTransient (time quadrature)
+    TransientLikelihoodFD([DistanceMarginalization(...)])  GravitationalWaveTransient (distance_marginalization=True)
     TransientLikelihoodFD(phase+distance marg)             GravitationalWaveTransient (phase+distance marginalization)
     TransientLikelihoodFD(time+phase marg)                 GravitationalWaveTransient (time and phase quadrature)
     HeterodynedTransientLikelihoodFD                       RelativeBinningGravitationalWaveTransient
@@ -425,6 +425,7 @@ class TestTransientLikelihoodFD:
         both sides produce the same waveform.
         """
         from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+        from jimgw.core.single_event.marginalization import PhaseMarginalization
 
         # Use phase=0 for jim: spins computed at phase=0 are consistent with
         # the phase_c=0 that TransientLikelihoodFD.evaluate() enforces.
@@ -436,7 +437,7 @@ class TestTransientLikelihoodFD:
             waveform=setup["waveform"],
             f_min=F_MIN,
             f_max=F_MAX,
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         ).evaluate(jim_params_ph0)
 
         priors = bilby.core.prior.PriorDict()
@@ -462,6 +463,7 @@ class TestTransientLikelihoodFD:
     def test_time_marginalized(self, setup):
         """Compare with dense time quadrature of bilby's non-marginalized likelihood."""
         from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+        from jimgw.core.single_event.marginalization import TimeMarginalization
 
         tc_range = (-0.1, 0.1)
 
@@ -470,7 +472,7 @@ class TestTransientLikelihoodFD:
             waveform=setup["waveform"],
             f_min=F_MIN,
             f_max=F_MAX,
-            time_marginalization={"tc_range": tc_range},
+            marginalizations=[TimeMarginalization(tc_range)],
         ).evaluate(setup["jim_params"].copy())
 
         bilby_ll = bilby_time_quadrature(setup, setup["bilby_params"], tc_range)
@@ -490,6 +492,7 @@ class TestTransientLikelihoodFD:
         """
         from jimgw.core.prior import PowerLawPrior
         from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+        from jimgw.core.single_event.marginalization import DistanceMarginalization
 
         dist_min, dist_max = 100.0, 2000.0
 
@@ -505,10 +508,11 @@ class TestTransientLikelihoodFD:
             waveform=setup["waveform"],
             f_min=F_MIN,
             f_max=F_MAX,
-            distance_marginalization={
-                "distance_prior": jim_distance_prior,
-                "n_dist_points": 10000,
-            },
+            marginalizations=[
+                DistanceMarginalization(
+                    distance_prior=jim_distance_prior, n_dist_points=10000
+                )
+            ],
         ).evaluate(setup["jim_params"].copy())
 
         bilby_priors = bilby.core.prior.PriorDict()
@@ -549,6 +553,10 @@ class TestTransientLikelihoodFD:
         """
         from jimgw.core.prior import PowerLawPrior
         from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+        from jimgw.core.single_event.marginalization import (
+            DistanceMarginalization,
+            PhaseMarginalization,
+        )
 
         dist_min, dist_max = 100.0, 2000.0
 
@@ -567,11 +575,12 @@ class TestTransientLikelihoodFD:
             waveform=setup["waveform"],
             f_min=F_MIN,
             f_max=F_MAX,
-            phase_marginalization=True,
-            distance_marginalization={
-                "distance_prior": jim_distance_prior,
-                "n_dist_points": 10000,
-            },
+            marginalizations=[
+                PhaseMarginalization(),
+                DistanceMarginalization(
+                    distance_prior=jim_distance_prior, n_dist_points=10000
+                ),
+            ],
         ).evaluate(jim_params_ph0.copy())
 
         bilby_priors = bilby.core.prior.PriorDict()
@@ -616,6 +625,10 @@ class TestTransientLikelihoodFD:
         rotation of the waveform at phase zero.
         """
         from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+        from jimgw.core.single_event.marginalization import (
+            PhaseMarginalization,
+            TimeMarginalization,
+        )
 
         bilby_params_ph0 = {**setup["bilby_params"], "phase": 0.0}
         jim_params_ph0 = bilby_to_jim_params(bilby_params_ph0)
@@ -627,8 +640,7 @@ class TestTransientLikelihoodFD:
             waveform=setup["waveform"],
             f_min=F_MIN,
             f_max=F_MAX,
-            time_marginalization={"tc_range": tc_range},
-            phase_marginalization=True,
+            marginalizations=[TimeMarginalization(tc_range), PhaseMarginalization()],
         ).evaluate(jim_params_ph0)
 
         bilby_ll = bilby_time_quadrature(
@@ -710,6 +722,7 @@ class TestHeterodynedTransientLikelihoodFD:
         from jimgw.core.single_event.likelihood import (
             HeterodynedTransientLikelihoodFD,
         )
+        from jimgw.core.single_event.marginalization import PhaseMarginalization
 
         bilby_ref_params = setup["bilby_params"].copy()
         bilby_ref_params_ph0 = {**bilby_ref_params, "phase": 0.0}
@@ -742,7 +755,7 @@ class TestHeterodynedTransientLikelihoodFD:
             f_max=F_MAX,
             epsilon=0.5,
             reference_parameters=jim_ref_params,
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
 
         # Slightly perturb to move away from reference point; keep phase=0 so

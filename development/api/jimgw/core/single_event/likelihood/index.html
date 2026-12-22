@@ -22,7 +22,7 @@
         <link rel="prev" href="../helpers/">
       
       
-        <link rel="next" href="../marginalization_config/">
+        <link rel="next" href="../marginalization/">
       
       
         
@@ -2154,6 +2154,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#jimgw.core.single_event.likelihood.SingleEventLikelihood.marginalized_parameter_names" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        marginalized_parameter_names
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#jimgw.core.single_event.likelihood.SingleEventLikelihood.trigger_time" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -2279,14 +2290,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../marginalization_config/" class="md-nav__link">
+      <a href="../marginalization/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-  marginalization_config
+  marginalization
 
     
   </span>
@@ -3537,6 +3548,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#jimgw.core.single_event.likelihood.SingleEventLikelihood.marginalized_parameter_names" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        marginalized_parameter_names
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#jimgw.core.single_event.likelihood.SingleEventLikelihood.trigger_time" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -3714,8 +3736,8 @@
 
 
         <p>Frequency-domain likelihood using the relative-binning (heterodyne) scheme.</p>
-<p>Optionally marginalizes over coalescence phase when <code>phase_marginalization</code>
-is provided.</p>
+<p>Supports optional marginalization over source parameters, except those that
+need the inner product at each frequency, such as the coalescence time.</p>
 
 
 <p><span class="doc-section-title">Parameters:</span></p>
@@ -3979,21 +4001,19 @@ likelihood parameters (e.g. mass-ratio → symmetric mass-ratio).</p>
           </tr>
           <tr class="doc-section-item">
             <td>
-                <code>phase_marginalization</code>
+                <code>marginalizations</code>
             </td>
             <td>
-                  <code><span title="typing.Optional">Optional</span>[<span title="typing.Union">Union</span>[<a class="autorefs autorefs-internal" title="PhaseMargConfig (jimgw.core.single_event.marginalization_config.PhaseMargConfig)" href="../marginalization_config/#jimgw.core.single_event.marginalization_config.PhaseMargConfig">PhaseMargConfig</a>, <span title="dict">dict</span>, <span title="bool">bool</span>]]</code>
+                  <code><span title="collections.abc.Sequence">Sequence</span>[<a class="autorefs autorefs-internal" title="Marginalization (jimgw.core.single_event.marginalization.Marginalization)" href="../marginalization/#jimgw.core.single_event.marginalization.Marginalization">Marginalization</a>]</code>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>If provided, marginalize over coalescence phase
-<code>phase_c</code>.  Pass a <a class="autorefs autorefs-internal" href="../marginalization_config/#jimgw.core.single_event.marginalization_config.PhaseMargConfig"><code>PhaseMargConfig</code></a>
-object, a plain dict <code>{}</code>, or <code>True</code> (shorthand for <code>PhaseMargConfig()</code>).
-<code>None</code> or <code>False</code> (default) disables phase marginalization.</p>
+                <p>Marginalizations to apply, in any order; see
+<a class="autorefs autorefs-internal" href="../marginalization/#jimgw.core.single_event.marginalization"><code>jimgw.core.single_event.marginalization</code></a>. Defaults to none.</p>
               </div>
             </td>
             <td>
-                  <code>None</code>
+                  <code>()</code>
             </td>
           </tr>
       </tbody>
@@ -4929,6 +4949,21 @@ to 2.12 s with a warning when the prior is unavailable and the data end
             </td>
           </tr>
           <tr class="doc-section-item">
+            <td><code><a class="autorefs autorefs-internal" title="marginalized_parameter_names: tuple[str, ...]
+
+  
+      property
+   (jimgw.core.single_event.likelihood.SingleEventLikelihood.marginalized_parameter_names)" href="./#jimgw.core.single_event.likelihood.SingleEventLikelihood.marginalized_parameter_names">marginalized_parameter_names</a></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<span title="str">str</span>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Parameters that the likelihood is marginalized over.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
             <td><code><a class="autorefs autorefs-internal" title="trigger_time: float
 
   
@@ -5055,6 +5090,28 @@ to 2.12 s with a warning when the prior is unavailable and the data end
     <div class="doc doc-contents ">
 
         <p>Duration of the data segment in seconds (taken from the first detector).</p>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="jimgw.core.single_event.likelihood.SingleEventLikelihood.marginalized_parameter_names" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">marginalized_parameter_names</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span></code>
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+<a href="#jimgw.core.single_event.likelihood.SingleEventLikelihood.marginalized_parameter_names" class="headerlink" title="Permanent link">¤</a></h3>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Parameters that the likelihood is marginalized over.</p>
 
     </div>
 
@@ -5400,8 +5457,7 @@ waveform input is always a dependency, regardless of distance support.</p>
 
 
         <p>Frequency-domain transient gravitational wave likelihood.</p>
-<p>Supports optional marginalization over coalescence time, phase,
-and/or luminosity distance.</p>
+<p>Supports optional marginalization over source parameters.</p>
 
 
 <p><span class="doc-section-title">Parameters:</span></p>
@@ -5506,62 +5562,19 @@ to the smaller of the two.</p>
           </tr>
           <tr class="doc-section-item">
             <td>
-                <code>time_marginalization</code>
+                <code>marginalizations</code>
             </td>
             <td>
-                  <code><span title="typing.Optional">Optional</span>[<span title="typing.Union">Union</span>[<a class="autorefs autorefs-internal" title="TimeMargConfig (jimgw.core.single_event.marginalization_config.TimeMargConfig)" href="../marginalization_config/#jimgw.core.single_event.marginalization_config.TimeMargConfig">TimeMargConfig</a>, <span title="dict">dict</span>, <span title="bool">bool</span>]]</code>
-            </td>
-            <td>
-              <div class="doc-md-description">
-                <p>If provided, marginalize over coalescence time
-<code>t_c</code>.  Pass a <a class="autorefs autorefs-internal" href="../marginalization_config/#jimgw.core.single_event.marginalization_config.TimeMargConfig"><code>TimeMargConfig</code></a>
-object, a plain dict (e.g. <code>{"tc_range": (-0.1, 0.1)}</code>), or <code>True</code>
-(shorthand for <code>TimeMargConfig()</code>).  <code>False</code> or the default <code>None</code>
-disables time marginalization.</p>
-              </div>
-            </td>
-            <td>
-                  <code>None</code>
-            </td>
-          </tr>
-          <tr class="doc-section-item">
-            <td>
-                <code>phase_marginalization</code>
-            </td>
-            <td>
-                  <code><span title="typing.Optional">Optional</span>[<span title="typing.Union">Union</span>[<a class="autorefs autorefs-internal" title="PhaseMargConfig (jimgw.core.single_event.marginalization_config.PhaseMargConfig)" href="../marginalization_config/#jimgw.core.single_event.marginalization_config.PhaseMargConfig">PhaseMargConfig</a>, <span title="dict">dict</span>, <span title="bool">bool</span>]]</code>
+                  <code><span title="collections.abc.Sequence">Sequence</span>[<a class="autorefs autorefs-internal" title="Marginalization (jimgw.core.single_event.marginalization.Marginalization)" href="../marginalization/#jimgw.core.single_event.marginalization.Marginalization">Marginalization</a>]</code>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>If provided, marginalize over coalescence phase
-<code>phase_c</code>.  Pass a <a class="autorefs autorefs-internal" href="../marginalization_config/#jimgw.core.single_event.marginalization_config.PhaseMargConfig"><code>PhaseMargConfig</code></a>
-object, a plain dict <code>{}</code>, or <code>True</code> (shorthand for <code>PhaseMargConfig()</code>).
-<code>False</code> or the default <code>None</code> disables phase marginalization.</p>
+                <p>Marginalizations to apply, in any order; see
+<a class="autorefs autorefs-internal" href="../marginalization/#jimgw.core.single_event.marginalization"><code>jimgw.core.single_event.marginalization</code></a>. Defaults to none.</p>
               </div>
             </td>
             <td>
-                  <code>None</code>
-            </td>
-          </tr>
-          <tr class="doc-section-item">
-            <td>
-                <code>distance_marginalization</code>
-            </td>
-            <td>
-                  <code><span title="typing.Optional">Optional</span>[<span title="typing.Union">Union</span>[<a class="autorefs autorefs-internal" title="DistanceMargConfig (jimgw.core.single_event.marginalization_config.DistanceMargConfig)" href="../marginalization_config/#jimgw.core.single_event.marginalization_config.DistanceMargConfig">DistanceMargConfig</a>, <span title="dict">dict</span>, <span title="bool">bool</span>]]</code>
-            </td>
-            <td>
-              <div class="doc-md-description">
-                <p>If provided, marginalize over luminosity
-distance <code>d_L</code>.  Pass a <a class="autorefs autorefs-internal" href="../marginalization_config/#jimgw.core.single_event.marginalization_config.DistanceMargConfig"><code>DistanceMargConfig</code></a>
-object or a plain dict (e.g. <code>{"distance_prior": prior, "n_dist_points": 10000}</code>).
-<code>False</code> or the default <code>None</code> disables distance marginalization.
-<code>True</code> is not supported — <code>distance_prior</code> has no default; pass a
-dict or <code>DistanceMargConfig</code> instead.</p>
-              </div>
-            </td>
-            <td>
-                  <code>None</code>
+                  <code>()</code>
             </td>
           </tr>
       </tbody>
@@ -5576,8 +5589,10 @@ dict or <code>DistanceMargConfig</code> instead.</p>
 <p>likelihood = TransientLikelihoodFD(
 ...     detectors, waveform,
 ...     f_min=20, f_max=1024,
-...     phase_marginalization=True,
-...     time_marginalization={"tc_range": (-0.1, 0.1)},
+...     marginalizations=[
+...         TimeMarginalization(tc_range=(-0.1, 0.1)),
+...         PhaseMarginalization(),
+...     ],
 ... )
 logL = likelihood.evaluate(params)</p>
 </blockquote>

@@ -2112,14 +2112,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../api/jimgw/core/single_event/marginalization_config/" class="md-nav__link">
+      <a href="../../api/jimgw/core/single_event/marginalization/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-  marginalization_config
+  marginalization
 
     
   </span>
@@ -3573,7 +3573,7 @@ Blocks that affect waveform inputs refresh that cache, while detector-projection
 </code></pre></div>
 <p>The cache-capable likelihood requires blocks to form an exact partition of the sampling parameters.
 A block that contains any waveform dependency refreshes the cache, so mixed blocks are safe but may be less efficient.
-Parameters that are analytically marginalised must not appear in the blocks — for example, the <code>["t_c"]</code> block above assumes <code>time_marginalization</code> is disabled; see <a href="https://github.com/GW-JAX-Team/Jim/blob/main/examples/GW170817_SwiG.py"><code>examples/GW170817_SwiG.py</code></a> for a run with time and phase marginalisation enabled, where the <code>t_c</code> and <code>phase_c</code> blocks are dropped entirely.</p>
+Parameters that are marginalised must not appear in the blocks — for example, the <code>["t_c"]</code> block above assumes no <code>TimeMarginalization</code>; see <a href="https://github.com/GW-JAX-Team/Jim/blob/main/examples/GW170817_SwiG.py"><code>examples/GW170817_SwiG.py</code></a> for a run with time and phase marginalisation enabled, where the <code>t_c</code> and <code>phase_c</code> blocks are dropped entirely.</p>
 <p>Key parameters:</p>
 <ul>
 <li><code>blocks</code> — ordered sampling-space parameter blocks for each Gibbs sweep.</li>

@@ -2279,14 +2279,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../api/jimgw/core/single_event/marginalization_config/" class="md-nav__link">
+      <a href="../../api/jimgw/core/single_event/marginalization/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-  marginalization_config
+  marginalization
 
     
   </span>
@@ -4157,13 +4157,13 @@ The CLI auto-infers transforms for all other cases and declares the angles that 
 <td><code>time_marginalization</code></td>
 <td>table</td>
 <td>—</td>
-<td>Optional — Analytically marginalise over coalescence time (see below)</td>
+<td>Optional — Numerically marginalise over coalescence time (see below)</td>
 </tr>
 <tr>
 <td><code>distance_marginalization</code></td>
 <td>table</td>
 <td>—</td>
-<td>Optional — Analytically marginalise over luminosity distance (see below)</td>
+<td>Optional — Numerically marginalise over luminosity distance (see below)</td>
 </tr>
 <tr>
 <td><code>heterodyne</code></td>
@@ -4179,6 +4179,9 @@ The CLI auto-infers transforms for all other cases and declares the angles that 
 </tr>
 </tbody>
 </table>
+<p>The marginalisations can be combined, except time with distance, which would be too slow.
+The likelihood with <code>heterodyne</code> supports phase and distance marginalisation, and the one with <code>multiband</code> supports none.
+A marginalised parameter must not appear in <code>[prior]</code> or <code>fixed_parameters</code>.</p>
 <h3 id="likelihoodtime_marginalization"><code>[likelihood.time_marginalization]</code><a class="headerlink" href="#likelihoodtime_marginalization" title="Permanent link">¤</a></h3>
 <div class="highlight"><pre><span></span><code><span class="k">[likelihood.time_marginalization]</span>
 <span class="n">tc_range</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="mf">-0.1</span><span class="p">,</span><span class="w"> </span><span class="mf">0.1</span><span class="p">]</span><span class="w">  </span><span class="c1"># seconds relative to trigger_time</span>

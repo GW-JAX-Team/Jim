@@ -2040,14 +2040,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../api/jimgw/core/single_event/marginalization_config/" class="md-nav__link">
+      <a href="../../api/jimgw/core/single_event/marginalization/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-  marginalization_config
+  marginalization
 
     
   </span>
@@ -3213,7 +3213,7 @@ For some sampling rates (744 Hz, for example) <span class="arithmatex">\(1/(1/f_
 When <code>f_max</code> is not given, the likelihood ends at the upper end of the frequency range of the data, or at the highest frequency of the data if that is lower, so the last bin is not lost to that rounding.</p>
 <p>Whitened data (<code>Detector.whitened_frequency_domain_data</code> and <code>whitened_time_domain_data</code>) use the frequency range of the data, not that of a likelihood; for data without a range, set <code>data.frequency_bounds</code> to limit them.</p>
 <h2 id="time-marginalisation">Time marginalisation<a class="headerlink" href="#time-marginalisation" title="Permanent link">¤</a></h2>
-<p>With <code>time_marginalization</code>, the likelihood is averaged over a uniform prior on <span class="arithmatex">\(t_c\)</span> in <code>tc_range</code>.
+<p>With <code>TimeMarginalization</code>, the likelihood is averaged over a uniform prior on <span class="arithmatex">\(t_c\)</span> in <code>tc_range</code>.
 The integral is a sum over cells <span class="arithmatex">\(k\)</span> of width <span class="arithmatex">\(\Delta t_k\)</span>:</p>
 <div class="arithmatex">\[\ln \bar L = \ln \left[\frac{1}{W}\sum_k L(t_k)\,\Delta t_k\right],\]</div>
 <p>with <span class="arithmatex">\(W\)</span> the width of <code>tc_range</code>.

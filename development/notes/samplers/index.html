@@ -2068,14 +2068,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../api/jimgw/core/single_event/marginalization_config/" class="md-nav__link">
+      <a href="../../api/jimgw/core/single_event/marginalization/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-  marginalization_config
+  marginalization
 
     
   </span>
@@ -3262,7 +3262,7 @@ A block whose parameters change the waveform refreshes the cache, so the wavefor
 A block that only changes the projection onto the detectors reuses the cache.</p>
 <p>When the waveform model supports analytic distance scaling, the luminosity distance is factored out of the waveform, so a <code>d_L</code> block reuses the cache.
 Otherwise a <code>d_L</code> block refreshes it like any other waveform parameter.</p>
-<p>The likelihood decides which parameters the waveform depends on after the sample transforms, the likelihood transforms, the fixed parameters and the analytic marginalisation have been applied.</p>
+<p>The likelihood decides which parameters the waveform depends on after the sample transforms, the likelihood transforms, the fixed parameters and the marginalisation have been applied.</p>
 <h2 id="smc-mutation">SMC mutation<a class="headerlink" href="#smc-mutation" title="Permanent link">¤</a></h2>
 <p>At every temperature, the SMC sampler moves all particles together, in coordinates fitted to them.
 The steps below run once per temperature, inside the jitted SMC step.</p>

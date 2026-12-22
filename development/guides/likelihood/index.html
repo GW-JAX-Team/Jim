@@ -957,10 +957,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#analytic-marginalisation" class="md-nav__link">
+  <a href="#marginalisation" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
-        Analytic Marginalisation
+        Marginalisation
       </span>
     </span>
   </a>
@@ -2085,14 +2085,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../api/jimgw/core/single_event/marginalization_config/" class="md-nav__link">
+      <a href="../../api/jimgw/core/single_event/marginalization/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-  marginalization_config
+  marginalization
 
     
   </span>
@@ -3203,10 +3203,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#analytic-marginalisation" class="md-nav__link">
+  <a href="#marginalisation" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
-        Analytic Marginalisation
+        Marginalisation
       </span>
     </span>
   </a>
@@ -3336,10 +3336,14 @@ Import any available model from <code>jimgw.core.single_event.waveform</code>:</
 </tr>
 </tbody>
 </table>
-<h3 id="analytic-marginalisation">Analytic Marginalisation<a class="headerlink" href="#analytic-marginalisation" title="Permanent link">¤</a></h3>
-<p>The likelihood supports analytic marginalisation over coalescence time, phase, and/or luminosity distance.
-Each is activated by passing a typed config object or a plain dict shorthand:</p>
+<h3 id="marginalisation">Marginalisation<a class="headerlink" href="#marginalisation" title="Permanent link">¤</a></h3>
+<p>The likelihood can be marginalised over coalescence phase (analytically), and over coalescence time or luminosity distance (numerically).
+Pass the ones you want as a list, in any order:</p>
 <div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">jimgw.core.prior</span><span class="w"> </span><span class="kn">import</span> <span class="n">PowerLawPrior</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">jimgw.core.single_event.marginalization</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">DistanceMarginalization</span><span class="p">,</span>
+    <span class="n">PhaseMarginalization</span><span class="p">,</span>
+<span class="p">)</span>
 
 <span class="n">distance_prior</span> <span class="o">=</span> <span class="n">PowerLawPrior</span><span class="p">(</span><span class="n">xmin</span><span class="o">=</span><span class="mf">100.0</span><span class="p">,</span> <span class="n">xmax</span><span class="o">=</span><span class="mf">5000.0</span><span class="p">,</span> <span class="n">alpha</span><span class="o">=</span><span class="mf">2.0</span><span class="p">,</span> <span class="n">parameter_names</span><span class="o">=</span><span class="p">[</span><span class="s2">"d_L"</span><span class="p">])</span>
 
@@ -3348,21 +3352,17 @@ Each is activated by passing a typed config object or a plain dict shorthand:</p
     <span class="n">waveform</span><span class="o">=</span><span class="n">waveform</span><span class="p">,</span>
     <span class="n">f_min</span><span class="o">=</span><span class="mf">20.0</span><span class="p">,</span>
     <span class="n">f_max</span><span class="o">=</span><span class="mf">1024.0</span><span class="p">,</span>
-    <span class="n">time_marginalization</span><span class="o">=</span><span class="p">{</span><span class="s2">"tc_range"</span><span class="p">:</span> <span class="p">(</span><span class="o">-</span><span class="mf">0.1</span><span class="p">,</span> <span class="mf">0.1</span><span class="p">)},</span>               <span class="c1"># or time_marginalization=True for default range</span>
-    <span class="n">phase_marginalization</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>                                   <span class="c1"># shorthand for PhaseMargConfig()</span>
-    <span class="n">distance_marginalization</span><span class="o">=</span><span class="p">{</span><span class="s2">"distance_prior"</span><span class="p">:</span> <span class="n">distance_prior</span><span class="p">},</span>  <span class="c1"># required: distance_prior</span>
+    <span class="n">marginalizations</span><span class="o">=</span><span class="p">[</span><span class="n">PhaseMarginalization</span><span class="p">(),</span> <span class="n">DistanceMarginalization</span><span class="p">(</span><span class="n">distance_prior</span><span class="p">)],</span>
 <span class="p">)</span>
 </code></pre></div>
 <p>Marginalising over these parameters reduces the effective dimensionality of the problem and can significantly speed up sampling.</p>
 <ul>
-<li><code>time_marginalization</code> — marginalises over <code>t_c</code> within the range set by <code>tc_range</code> (default <code>(-0.1, 0.1)</code>), with a uniform prior on <code>t_c</code> in that range; see the <a href="../../notes/likelihood_details/#time-marginalisation">technical notes</a> for the normalisation.
-  Pass <code>{}</code> to use the default range, or <code>{"tc_range": (lo, hi)}</code> for a custom range.</li>
-<li><code>phase_marginalization</code> — marginalises over <code>phase_c</code>.
-  Pass <code>True</code>, <code>{}</code>, or a <code>PhaseMargConfig()</code> instance.</li>
-<li><code>distance_marginalization</code> — marginalises over <code>d_L</code>.
-  Pass a dict with <code>distance_prior</code> (a 1-D prior over luminosity distance) and optionally <code>n_dist_points</code> and <code>ref_dist</code>.
-  Unlike the other two options, <code>True</code> is <strong>not</strong> supported and will raise a <code>ValueError</code> because <code>distance_prior</code> has no default; always pass <code>{"distance_prior": ...}</code>.</li>
+<li><code>TimeMarginalization(tc_range=(-0.1, 0.1))</code> marginalises over <code>t_c</code> with a uniform prior in <code>tc_range</code>; see the <a href="../../notes/likelihood_details/#time-marginalisation">technical notes</a> for the normalisation.</li>
+<li><code>PhaseMarginalization()</code> marginalises over <code>phase_c</code> with a uniform prior; it is exact only for a signal with just the (2, 2) mode.</li>
+<li><code>DistanceMarginalization(distance_prior)</code> marginalises over <code>d_L</code> with a bounded 1-D prior, and optionally takes <code>n_dist_points</code> and <code>ref_dist</code>.</li>
 </ul>
+<p>Time and distance marginalisation cannot be used together, because it would be too slow.
+<code>HeterodynedTransientLikelihoodFD</code> supports phase and distance marginalisation, and <code>MultibandedTransientLikelihoodFD</code> none.</p>
 <h3 id="fixing-parameters">Fixing Parameters<a class="headerlink" href="#fixing-parameters" title="Permanent link">¤</a></h3>
 <p>To fix some parameters at known values (e.g. for testing or when marginalising externally), pass them via <code>fixed_parameters</code>:</p>
 <div class="highlight"><pre><span></span><code><span class="n">likelihood</span> <span class="o">=</span> <span class="n">TransientLikelihoodFD</span><span class="p">(</span>
@@ -3447,6 +3447,7 @@ The <a href="../../notes/likelihood_details/#heterodyning-relative-binning">tech
 It requires a set of <em>reference parameters</em> around which the binning is constructed.</p>
 <h4 id="providing-reference-parameters-directly">Providing reference parameters directly<a class="headerlink" href="#providing-reference-parameters-directly" title="Permanent link">¤</a></h4>
 <div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">jimgw.core.single_event.likelihood</span><span class="w"> </span><span class="kn">import</span> <span class="n">HeterodynedTransientLikelihoodFD</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">jimgw.core.single_event.marginalization</span><span class="w"> </span><span class="kn">import</span> <span class="n">PhaseMarginalization</span>
 
 <span class="n">likelihood</span> <span class="o">=</span> <span class="n">HeterodynedTransientLikelihoodFD</span><span class="p">(</span>
     <span class="n">detectors</span><span class="o">=</span><span class="p">[</span><span class="n">H1</span><span class="p">,</span> <span class="n">L1</span><span class="p">],</span>
@@ -3454,7 +3455,7 @@ It requires a set of <em>reference parameters</em> around which the binning is c
     <span class="n">f_min</span><span class="o">=</span><span class="mf">20.0</span><span class="p">,</span>
     <span class="n">f_max</span><span class="o">=</span><span class="mf">1024.0</span><span class="p">,</span>
     <span class="n">reference_parameters</span><span class="o">=</span><span class="n">ref_params</span><span class="p">,</span>  <span class="c1"># dict with all waveform parameters</span>
-    <span class="n">phase_marginalization</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+    <span class="n">marginalizations</span><span class="o">=</span><span class="p">[</span><span class="n">PhaseMarginalization</span><span class="p">()],</span>
 <span class="p">)</span>
 </code></pre></div>
 <h4 id="automatic-reference-parameter-search">Automatic reference-parameter search<a class="headerlink" href="#automatic-reference-parameter-search" title="Permanent link">¤</a></h4>

@@ -53,7 +53,7 @@ def test_history_blocks(monkeypatch):
 
     def track(state, values, counts, draws):
         assert values.shape == counts.shape == (width,)
-        assert draws.shape == (10, width)
+        assert draws.shape == (200, width)
         assert draws.dtype == np.float64 and draws.device == device
         calls.append(draws.shape)
         return step(state, values, counts, draws)
@@ -71,15 +71,57 @@ def test_history_blocks(monkeypatch):
         calls.clear()
         expected = engine.integrate(levels, counts, 0.3, host_rng)
         actual = engine.integrate(levels, counts, 0.3, engine_rng, device=device)
-        assert len(calls) == 20 * math.ceil(n / width)
+        assert len(calls) == math.ceil(n / width)
         np.testing.assert_array_equal(actual[0], expected[0])
         assert actual[1] == expected[1]
         assert actual[2] == pytest.approx(expected[2], abs=1e-11, rel=0)
         assert engine_rng.bit_generator.state == host_rng.bit_generator.state
 
 
-def test_history_reuse():
-    """Different row counts and data must not trigger another compilation."""
+def test_history_batch_limit(monkeypatch):
+    """Check all simulated values and the batch width on both sides of the cap."""
+    width = 32
+    monkeypatch.setattr(engine, "_HISTORY_BLOCK", width)
+    device = jax.devices()[0]
+    step = engine._history_step
+    batches = []
+    calls = []
+
+    def track(state, values, counts, draws):
+        batches.append(draws.shape)
+        return step(state, values, counts, draws)
+
+    class Stream:
+        def __init__(self):
+            self.rng = np.random.default_rng(72)
+
+        def standard_exponential(self, shape):
+            calls.append(shape)
+            return self.rng.standard_exponential(shape)
+
+    monkeypatch.setattr(engine, "_history_step", track)
+    stream = Stream()
+    reference = np.random.default_rng(72)
+    for n, batch in ((8 * width, 200), (8 * width + 1, 10), (2 * width - 1, 200)):
+        levels = np.linspace(-90.0, 40.0, n)
+        counts = np.arange(n, 0, -1)
+        draws = reference.standard_exponential((200, n))
+        loss = draws / counts
+        log_volume = -np.cumsum(loss, axis=1)
+        mass = np.exp(log_volume + loss) * -np.expm1(-loss)
+        expected = np.log(np.sum(np.exp(levels) * mass, axis=1))
+        batches.clear()
+        calls.clear()
+        actual = engine._device_histories(levels, counts, stream, device)
+        assert calls == [(10, n)] * 20
+        assert batches == [(batch, width)] * (200 // batch * math.ceil(n / width))
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-12)
+        assert stream.rng.bit_generator.state == reference.bit_generator.state
+
+
+def test_history_reuse(monkeypatch):
+    """Reuse the compiled program for each batch width across different lengths."""
+    monkeypatch.setattr(engine, "_HISTORY_BLOCK", 32)
     rng = np.random.default_rng(8)
     device = jax.devices()[0]
     events = []
@@ -91,18 +133,24 @@ def test_history_reuse():
     engine._history_step.clear_cache()
     jax.monitoring.register_event_time_span_listener(record)
     try:
-        engine.integrate(np.arange(4.0), np.arange(4, 0, -1), 0.0, rng, device=device)
-        jax.effects_barrier()
-        assert any(e.endswith("backend_compile_duration") for e in events)
-        events.clear()
-        n = engine._HISTORY_BLOCK + 5
-        engine.integrate(
-            np.arange(n, dtype=float), np.arange(n, 0, -1), 0.0, rng, device=device
-        )
-        jax.effects_barrier()
+        for n, first in (
+            (4, True),
+            (37, False),
+            (257, True),
+            (300, False),
+            (33, False),
+        ):
+            events.clear()
+            engine.integrate(
+                np.arange(n, dtype=float), np.arange(n, 0, -1), 0.0, rng, device=device
+            )
+            jax.effects_barrier()
+            if first:
+                assert any(e.endswith("backend_compile_duration") for e in events)
+            else:
+                assert not events
     finally:
         jax.monitoring.unregister_event_time_span_listener(record)
-    assert not events
 
 
 def test_invalid_history_inputs():

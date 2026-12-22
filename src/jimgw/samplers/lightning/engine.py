@@ -316,6 +316,7 @@ def kernel(
 _HISTORIES = 200
 _HISTORY_BATCH = 10
 _HISTORY_BLOCK = 8192
+_MAX_PACKED_BLOCKS = 8
 
 
 @jax.jit
@@ -342,19 +343,27 @@ def _device_histories(levels, live_counts, rng, device):
         counts_block = np.pad(live_counts[cols], (0, pad), constant_values=1)
         blocks.append((cols, pad, jax.device_put((levels_block, counts_block), device)))
 
-    initial = jax.device_put(
-        (np.zeros(_HISTORY_BATCH), np.full(_HISTORY_BATCH, -np.inf)), device
-    )
+    # Cap the grouped host draws at 100 MiB and stream longer stages in tens.
+    batch = _HISTORIES if len(blocks) <= _MAX_PACKED_BLOCKS else _HISTORY_BATCH
+    initial = jax.device_put((np.zeros(batch), np.full(batch, -np.inf)), device)
     histories = []
-    for _ in range(_HISTORIES // _HISTORY_BATCH):
-        draws = rng.standard_exponential((_HISTORY_BATCH, n))
+    for _ in range(_HISTORIES // batch):
+        draws = [
+            rng.standard_exponential((_HISTORY_BATCH, n))
+            for _ in range(batch // _HISTORY_BATCH)
+        ]
         state = initial
         for cols, pad, (values, counts) in blocks:
-            chunk = draws[:, cols]
-            if pad:
-                chunk = np.pad(chunk, ((0, 0), (0, pad)))
+            if len(draws) == 1:
+                chunk = draws[0][:, cols]
+                if pad:
+                    chunk = np.pad(chunk, ((0, 0), (0, pad)))
+            else:
+                chunk = np.empty((batch, _HISTORY_BLOCK))
+                stop = _HISTORY_BLOCK - pad
+                np.concatenate([group[:, cols] for group in draws], out=chunk[:, :stop])
+                chunk[:, stop:] = 0.0
             state = _history_step(state, values, counts, jax.device_put(chunk, device))
-        # Synchronize once per batch so pending transfers cannot accumulate.
         histories.append(np.asarray(state[1]))
     return np.concatenate(histories)
 

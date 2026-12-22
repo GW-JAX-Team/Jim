@@ -456,7 +456,11 @@ After each fast CUDA stage, Lightning estimates uncertainty in the log evidence 
 NumPy generates the same random draws in groups of ten on both backends.
 With JAX double precision enabled, the CUDA path accumulates their contributions on the sampling device in blocks of 8,192 rows.
 A short final block is padded with zero shrinkage, so its padding adds no probability mass.
-The first call can compile this reduction and later stages can reuse it even with different row counts.
+For stages of up to 65,536 rows, each block processes all 200 histories together.
+Only the last block returns the integrals to the host.
+This keeps at most 100 MiB of random draws on the host, plus a 12.5 MiB transfer buffer per block and runtime workspace.
+Longer stages stream ten histories at a time to limit memory use, returning one result per group.
+JAX can compile once for each batch size and reuse that program for different row counts.
 CPU runs keep the host reduction.
 Both paths compute the evidence point estimate and posterior weights on the host and include the uncertainty in the initial support fraction.
 The simulated uncertainty can differ slightly through floating-point summation order.

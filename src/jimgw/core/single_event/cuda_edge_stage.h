@@ -1,3 +1,4 @@
+// Includes code adapted from gw-speed-limit (arXiv:2612.28780). See NOTICE.md.
 // Private CUDA final stage of the single-pass fit. Included at the end of aligned_stage.h.
 // Both entry points take host arrays and the same arguments as their CPU versions in edge_time.cpp
 // and edge_stage.cpp. Every point carries the fp64 time at which it was scored.

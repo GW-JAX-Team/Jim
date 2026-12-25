@@ -1,3 +1,4 @@
+// Includes code adapted from gw-speed-limit (arXiv:2612.28780). See NOTICE.md.
 // Fast single-precision CUDA aligned walk kernel and shared chart/calibration helpers.
 // Included inside aligned_walk.h when JIM_FAST_WALKS is defined.
 // Reimplemented from specifications for Jim/ripple:

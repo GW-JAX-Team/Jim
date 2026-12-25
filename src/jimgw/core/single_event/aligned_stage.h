@@ -1,3 +1,4 @@
+// Includes code adapted from gw-speed-limit (arXiv:2612.28780). See NOTICE.md.
 // Native paired differential evolution. Each iteration reads one stable
 // snapshot of the live set. The likelihood and move code live in aligned_walk.h.
 #pragma once

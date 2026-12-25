@@ -1,3 +1,4 @@
+// Includes code adapted from gw-speed-limit (arXiv:2612.28780). See NOTICE.md.
 // Fast SIMD float32 CPU aligned walk with fp64 banded calibration marginalization.
 // Uses Structure-of-Arrays (SoA) edge/bin tables transposed once per stage so GCC/Clang
 // auto-vectorizes waveform evaluation, phasors and bin contractions with #pragma omp simd.

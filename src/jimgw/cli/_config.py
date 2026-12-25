@@ -606,19 +606,16 @@ class LikelihoodConfig(BaseModel):
             and self.distance_marginalization is not None
         ):
             raise ValueError(
-                "Joint time + distance marginalization is not yet supported"
+                "time_marginalization and distance_marginalization cannot be used "
+                "together, because it would be too slow. Keep one of them and sample "
+                "the other parameter."
             )
         if self.heterodyne is not None and self.multiband is not None:
             raise ValueError("heterodyne and multiband cannot both be set")
-        if self.heterodyne is not None:
-            if self.time_marginalization is not None:
-                raise ValueError(
-                    "time_marginalization cannot be used with heterodyne likelihood"
-                )
-            if self.distance_marginalization is not None:
-                raise ValueError(
-                    "distance_marginalization cannot be used with heterodyne likelihood"
-                )
+        if self.heterodyne is not None and self.time_marginalization is not None:
+            raise ValueError(
+                "time_marginalization cannot be used with heterodyne likelihood"
+            )
         if self.multiband is not None:
             if self.time_marginalization is not None:
                 raise ValueError(

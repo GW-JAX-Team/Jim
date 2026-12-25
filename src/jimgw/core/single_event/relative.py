@@ -165,12 +165,9 @@ class AlignedRelativeLikelihood(LikelihoodBase):
         single_sum=False,
         enabled=False,
     ):
-        if not isinstance(dense, TransientLikelihoodFD) or any(
-            (
-                dense.phase_marginalization,
-                dense.time_marginalization,
-                dense.distance_marginalization,
-            )
+        if (
+            not isinstance(dense, TransientLikelihoodFD)
+            or dense.marginalized_parameter_names
         ):
             raise ValueError("Expected a non-marginalized TransientLikelihoodFD")
         model = dense.waveform

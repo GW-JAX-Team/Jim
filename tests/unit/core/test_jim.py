@@ -10,6 +10,10 @@ import pytest
 
 from jimgw.core.jim import Jim
 from jimgw.core.prior import CombinePrior, UniformPrior
+from jimgw.core.single_event.marginalization import (
+    CombinedMarginalization,
+    PhaseMarginalization,
+)
 from jimgw.core.transforms import (
     BoundToUnbound,
     ConditionalBijectiveTransform,
@@ -491,9 +495,6 @@ class TestJimPriorLikelihoodConsistencyChecks:
             def __init__(self, waveform, fixed_parameters):
                 self.waveform = waveform
                 self.fixed_parameters = fixed_parameters or {}
-                self.time_marginalization = False
-                self.phase_marginalization = False
-                self.distance_marginalization = False
 
             def _evaluate(self, params) -> Float:
                 return 0.0
@@ -661,7 +662,7 @@ class TestJimPriorLikelihoodConsistencyChecks:
         likelihood = self._make_mock_single_event_likelihood(
             waveform_parameter_names=("M_c", "ra", "dec", "psi", "t_c"),
         )
-        likelihood.phase_marginalization = True
+        likelihood.marginalization = CombinedMarginalization([PhaseMarginalization()])
         with pytest.raises(ValueError, match="Marginalized parameter.*phase_c"):
             Jim(
                 likelihood=likelihood,

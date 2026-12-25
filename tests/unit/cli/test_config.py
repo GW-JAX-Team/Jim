@@ -999,7 +999,7 @@ _DISTANCE_MARGINALIZATION = {
                 "time_marginalization": {},
                 "distance_marginalization": _DISTANCE_MARGINALIZATION,
             },
-            "Joint time \\+ distance",
+            "distance_marginalization cannot be used together",
         ),
         (
             {"heterodyne": {}, "multiband": {}},
@@ -1008,10 +1008,6 @@ _DISTANCE_MARGINALIZATION = {
         (
             {"heterodyne": {}, "time_marginalization": {}},
             "time_marginalization cannot be used with heterodyne",
-        ),
-        (
-            {"heterodyne": {}, "distance_marginalization": _DISTANCE_MARGINALIZATION},
-            "distance_marginalization cannot be used with heterodyne",
         ),
         (
             {"multiband": {}, "time_marginalization": {}},

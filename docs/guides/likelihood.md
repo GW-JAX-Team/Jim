@@ -39,13 +39,17 @@ likelihood = TransientLikelihoodFD(
 | `f_min` / `f_max` | Frequency range for the likelihood integral |
 | `fixed_parameters` | Dictionary of parameter values to hold fixed during sampling |
 
-### Analytic Marginalisation
+### Marginalisation
 
-The likelihood supports analytic marginalisation over coalescence time, phase, and/or luminosity distance.
-Each is activated by passing a typed config object or a plain dict shorthand:
+The likelihood can be marginalised over coalescence phase (analytically), and over coalescence time or luminosity distance (numerically).
+Pass the ones you want as a list, in any order:
 
 ```python
 from jimgw.core.prior import PowerLawPrior
+from jimgw.core.single_event.marginalization import (
+    DistanceMarginalization,
+    PhaseMarginalization,
+)
 
 distance_prior = PowerLawPrior(xmin=100.0, xmax=5000.0, alpha=2.0, parameter_names=["d_L"])
 
@@ -54,21 +58,18 @@ likelihood = TransientLikelihoodFD(
     waveform=waveform,
     f_min=20.0,
     f_max=1024.0,
-    time_marginalization={"tc_range": (-0.1, 0.1)},               # or time_marginalization=True for default range
-    phase_marginalization=True,                                   # shorthand for PhaseMargConfig()
-    distance_marginalization={"distance_prior": distance_prior},  # required: distance_prior
+    marginalizations=[PhaseMarginalization(), DistanceMarginalization(distance_prior)],
 )
 ```
 
 Marginalising over these parameters reduces the effective dimensionality of the problem and can significantly speed up sampling.
 
-- `time_marginalization` — marginalises over `t_c` within the range set by `tc_range` (default `(-0.1, 0.1)`), with a uniform prior on `t_c` in that range; see the [technical notes](../notes/likelihood_details.md#time-marginalisation) for the normalisation.
-  Pass `{}` to use the default range, or `{"tc_range": (lo, hi)}` for a custom range.
-- `phase_marginalization` — marginalises over `phase_c`.
-  Pass `True`, `{}`, or a `PhaseMargConfig()` instance.
-- `distance_marginalization` — marginalises over `d_L`.
-  Pass a dict with `distance_prior` (a 1-D prior over luminosity distance) and optionally `n_dist_points` and `ref_dist`.
-  Unlike the other two options, `True` is **not** supported and will raise a `ValueError` because `distance_prior` has no default; always pass `{"distance_prior": ...}`.
+- `TimeMarginalization(tc_range=(-0.1, 0.1))` marginalises over `t_c` with a uniform prior in `tc_range`; see the [technical notes](../notes/likelihood_details.md#time-marginalisation) for the normalisation.
+- `PhaseMarginalization()` marginalises over `phase_c` with a uniform prior; it is exact only for a signal with just the (2, 2) mode.
+- `DistanceMarginalization(distance_prior)` marginalises over `d_L` with a bounded 1-D prior, and optionally takes `n_dist_points` and `ref_dist`.
+
+Time and distance marginalisation cannot be used together, because it would be too slow.
+`HeterodynedTransientLikelihoodFD` supports phase and distance marginalisation, and `MultibandedTransientLikelihoodFD` none.
 
 ### Fixing Parameters
 
@@ -164,6 +165,7 @@ It requires a set of *reference parameters* around which the binning is construc
 
 ```python
 from jimgw.core.single_event.likelihood import HeterodynedTransientLikelihoodFD
+from jimgw.core.single_event.marginalization import PhaseMarginalization
 
 likelihood = HeterodynedTransientLikelihoodFD(
     detectors=[H1, L1],
@@ -171,7 +173,7 @@ likelihood = HeterodynedTransientLikelihoodFD(
     f_min=20.0,
     f_max=1024.0,
     reference_parameters=ref_params,  # dict with all waveform parameters
-    phase_marginalization=True,
+    marginalizations=[PhaseMarginalization()],
 )
 ```
 

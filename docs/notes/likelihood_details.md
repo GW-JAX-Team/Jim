@@ -22,10 +22,17 @@ Whitened data (`Detector.whitened_frequency_domain_data` and `whitened_time_doma
 
 ## Time marginalisation
 
-With `time_marginalization`, the likelihood is averaged over a uniform prior on $t_c$ in `tc_range`.
-The average is a sum over the samples of the FFT time grid that lie inside the range, each weighted by the time spacing $1/(N\,\Delta f)$ of the FFT grid of length $N$, divided by the width $W$ of `tc_range`:
+With `TimeMarginalization`, the likelihood is averaged over a uniform prior on $t_c$ in `tc_range`.
+The integral is a sum over cells $k$ of width $\Delta t_k$:
 
-$$\ln \bar L = \ln \left[\frac{1}{W}\sum_{t_k \in \text{tc\_range}} \frac{L(t_k)}{N\,\Delta f}\right].$$
+$$\ln \bar L = \ln \left[\frac{1}{W}\sum_k L(t_k)\,\Delta t_k\right],$$
+
+with $W$ the width of `tc_range`.
+The start cells tile `tc_range` with at least eight cells per cycle of the highest frequency, and a chirp-z transform gives the inner product of data and template at all of them.
+The cells that hold more than $e^{-20}$ of the integral, with their neighbours, are split into eight while they number at most 64, at most three times.
+Splitting all of them keeps every boundary between cells of different widths where the integrand is negligible.
+There the inner product, with the band centre removed, is the Lagrange interpolant through the 17 nearest start cells.
+The midpoint rule's endpoint term, $\frac{h^2}{24}\left[L'(t_\mathrm{high}) - L'(t_\mathrm{low})\right]$ with $h$ the width of the cell at each end, is added, so the integrand need not vanish at the ends of `tc_range`.
 
 The evidence of a run with time marginalisation includes the prior on $t_c$, normalised over `tc_range`, so it is comparable with a run that samples $t_c$ with a uniform prior on the same range.
 The posterior of the other parameters does not depend on the normalisation.

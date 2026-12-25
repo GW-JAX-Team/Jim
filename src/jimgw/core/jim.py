@@ -187,15 +187,7 @@ class Jim:
                 self.likelihood_parameter_names
             )
         if isinstance(likelihood, SingleEventLikelihood):
-            self.marginalized_parameter_names = tuple(
-                parameter_name
-                for flag_name, parameter_name in (
-                    ("time_marginalization", "t_c"),
-                    ("phase_marginalization", "phase_c"),
-                    ("distance_marginalization", "d_L"),
-                )
-                if getattr(likelihood, flag_name, False)
-            )
+            self.marginalized_parameter_names = likelihood.marginalized_parameter_names
         else:
             self.marginalized_parameter_names = ()
 
@@ -285,7 +277,7 @@ class Jim:
             ValueError: If any transform (sample or likelihood) produces a parameter
                 that already exists in the current parameter space but is not consumed
                 by that same transform; if prior parameters overlap with fixed
-                parameters; if analytically marginalized parameters appear in the
+                parameters; if marginalized parameters appear in the
                 prior, sampling, or likelihood parameter spaces; if prior parameters
                 are not consumed by the likelihood; or if the likelihood requires
                 parameters not provided by the prior or fixed_parameters.

@@ -3,13 +3,12 @@ from abc import abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from numbers import Integral
-from typing import Any, Optional, Union
+from typing import Any, ClassVar, Literal, Optional
 
 import jax
 import jax.numpy as jnp
 from evosax.algorithms import CMA_ES
 from evosax.core.restart import RestartParams, RestartState, cma_cond
-from jax.scipy.special import logsumexp
 from jaxtyping import Array, Complex, Float
 from ripplegw.interfaces import DistanceScaledWaveform, Waveform
 from scipy.interpolate import interp1d
@@ -18,10 +17,9 @@ from jimgw.core.base import LikelihoodBase
 from jimgw.core.constants import EARTH_RADIUS_LIGHT_S, MTSUN
 from jimgw.core.prior import Prior, find_specific_prior
 from jimgw.core.single_event.detector import Detector
-from jimgw.core.single_event.marginalization_config import (
-    DistanceMargConfig,
-    PhaseMargConfig,
-    TimeMargConfig,
+from jimgw.core.single_event.marginalization import (
+    CombinedMarginalization,
+    Marginalization,
 )
 from jimgw.core.single_event.utils import (
     FixedParameters,
@@ -30,7 +28,7 @@ from jimgw.core.single_event.utils import (
     inner_product,
 )
 from jimgw.core.transforms import NtoMTransform
-from jimgw.core.utils import log_i0, round_up_to_power_of_two
+from jimgw.core.utils import round_up_to_power_of_two
 from jimgw.typing import ComplexScalar, FloatLike, FloatScalar
 
 logger = logging.getLogger(__name__)
@@ -45,7 +43,9 @@ class SingleEventLikelihood(LikelihoodBase):
     detectors: Sequence[Detector]
     waveform: Waveform
     fixed_parameters: FixedParameters
-    ref_dist: FloatLike
+    frequencies: Float[Array, " n_freq"]
+    marginalization: CombinedMarginalization = CombinedMarginalization(())
+    _available_inner_product_axes: ClassVar[tuple[Literal["frequency"], ...]] = ()
     _detector_data_selections: tuple[slice | Array, ...]
     _detector_psd_selections: tuple[slice | Array, ...]
 
@@ -123,9 +123,6 @@ class SingleEventLikelihood(LikelihoodBase):
         self.waveform = waveform
         self.fixed_parameters = fixed_parameters if fixed_parameters is not None else {}
         self._shared_trigger_time(self.detectors)
-        self.time_marginalization = False
-        self.phase_marginalization = False
-        self.distance_marginalization = False
 
         self._prepare_detector_frequency_selections(f_min, f_max)
 
@@ -134,25 +131,35 @@ class SingleEventLikelihood(LikelihoodBase):
         for detector in self.detectors:
             detector._freeze()
 
-    def _warn_if_phase_marginalization_is_inexact(self) -> None:
-        """Warn that phase marginalization needs a signal with the (2, 2) mode alone."""
-        metadata = getattr(self.waveform, "waveform_metadata", {})
-        reasons = []
-        if metadata.get("is_precessing"):
-            reasons.append("precession")
-        if (metadata.get("highest_mode") or 2) > 2:
-            reasons.append(f"modes up to m = {metadata['highest_mode']}")
-        if reasons:
-            logger.warning(
-                "phase_marginalization assumes a signal with only the (2, 2) mode, "
-                "but %r has %s, so the marginalized likelihood may be inaccurate.",
-                self.waveform,
-                " and ".join(reasons),
-            )
+    def _prepare_marginalization(
+        self, marginalizations: Sequence[Marginalization]
+    ) -> CombinedMarginalization:
+        """Combine the marginalizations and prepare them for this likelihood."""
+        combined = CombinedMarginalization(marginalizations)
+        for name in combined.parameter_names:
+            if name in self.fixed_parameters:
+                raise ValueError(
+                    f"Cannot have {name} fixed while marginalizing over {name}"
+                )
+        for component in combined.components:
+            for axis in component.inner_product_axes:
+                if axis not in self._available_inner_product_axes:
+                    raise ValueError(
+                        f"{type(component).__name__} cannot be used with "
+                        f"{type(self).__name__}, which does not compute the inner "
+                        f"product at each {axis}. Sample "
+                        f"{', '.join(component.parameter_names)} instead."
+                    )
+        return combined.prepare(self.detectors, self.waveform, self.frequencies)
 
     # ------------------------------------------------------------------
     # Properties
     # ------------------------------------------------------------------
+
+    @property
+    def marginalized_parameter_names(self) -> tuple[str, ...]:
+        """Parameters that the likelihood is marginalized over."""
+        return self.marginalization.parameter_names
 
     @property
     def duration(self) -> FloatLike:
@@ -220,12 +227,7 @@ class SingleEventLikelihood(LikelihoodBase):
     ) -> dict[str, FloatLike]:
         """Add marginalization defaults and fixed parameters."""
         prepared_params = dict(params)
-        if self.time_marginalization:
-            prepared_params["t_c"] = 0.0
-        if self.phase_marginalization:
-            prepared_params["phase_c"] = 0.0
-        if self.distance_marginalization:
-            prepared_params["d_L"] = self.ref_dist
+        prepared_params.update(self.marginalization.reference_parameters)
         apply_fixed_parameters(prepared_params, self.fixed_parameters)
         return prepared_params
 
@@ -512,8 +514,7 @@ class ZeroLikelihood(LikelihoodBase):
 class TransientLikelihoodFD(SingleEventLikelihood):
     """Frequency-domain transient gravitational wave likelihood.
 
-    Supports optional marginalization over coalescence time, phase,
-    and/or luminosity distance.
+    Supports optional marginalization over source parameters.
 
     Args:
         detectors: List of detector objects containing data and metadata.
@@ -530,31 +531,22 @@ class TransientLikelihoodFD(SingleEventLikelihood):
             Can be a single float or a per-detector dictionary.  Must not exceed
             the maximum frequency of the data or the Nyquist frequency.  Defaults
             to the smaller of the two.
-        time_marginalization: If provided, marginalize over coalescence time
-            ``t_c``.  Pass a [`TimeMargConfig`][jimgw.core.single_event.likelihood.TimeMargConfig]
-            object, a plain dict (e.g. ``{"tc_range": (-0.1, 0.1)}``), or ``True``
-            (shorthand for ``TimeMargConfig()``).  ``False`` or the default ``None``
-            disables time marginalization.
-        phase_marginalization: If provided, marginalize over coalescence phase
-            ``phase_c``.  Pass a [`PhaseMargConfig`][jimgw.core.single_event.likelihood.PhaseMargConfig]
-            object, a plain dict ``{}``, or ``True`` (shorthand for ``PhaseMargConfig()``).
-            ``False`` or the default ``None`` disables phase marginalization.
-        distance_marginalization: If provided, marginalize over luminosity
-            distance ``d_L``.  Pass a [`DistanceMargConfig`][jimgw.core.single_event.likelihood.DistanceMargConfig]
-            object or a plain dict (e.g. ``{"distance_prior": prior, "n_dist_points": 10000}``).
-            ``False`` or the default ``None`` disables distance marginalization.
-            ``True`` is not supported — ``distance_prior`` has no default; pass a
-            dict or `DistanceMargConfig` instead.
+        marginalizations: Marginalizations to apply, in any order; see
+            [`jimgw.core.single_event.marginalization`][]. Defaults to none.
 
     Example:
         >>> likelihood = TransientLikelihoodFD(
         ...     detectors, waveform,
         ...     f_min=20, f_max=1024,
-        ...     phase_marginalization=True,
-        ...     time_marginalization={"tc_range": (-0.1, 0.1)},
+        ...     marginalizations=[
+        ...         TimeMarginalization(tc_range=(-0.1, 0.1)),
+        ...         PhaseMarginalization(),
+        ...     ],
         ... )
         >>> logL = likelihood.evaluate(params)
     """
+
+    _available_inner_product_axes = ("frequency",)
 
     # ------------------------------------------------------------------
     # Construction
@@ -568,11 +560,7 @@ class TransientLikelihoodFD(SingleEventLikelihood):
         fixed_parameters: Optional[FixedParameters] = None,
         f_min: Optional[float | dict[str, float]] = None,
         f_max: Optional[float | dict[str, float]] = None,
-        time_marginalization: Optional[Union[TimeMargConfig, dict, bool]] = None,
-        phase_marginalization: Optional[Union[PhaseMargConfig, dict, bool]] = None,
-        distance_marginalization: Optional[
-            Union[DistanceMargConfig, dict, bool]
-        ] = None,
+        marginalizations: Sequence[Marginalization] = (),
     ) -> None:
         super().__init__(
             detectors,
@@ -593,60 +581,7 @@ class TransientLikelihoodFD(SingleEventLikelihood):
             jnp.searchsorted(self.frequencies, freqs) for freqs in _frequencies
         ]
 
-        # --------------------------------------------------------------
-        # Marginalization input validation
-        # --------------------------------------------------------------
-
-        if isinstance(time_marginalization, dict):
-            time_marginalization = TimeMargConfig(**time_marginalization)
-        elif time_marginalization is True:
-            time_marginalization = TimeMargConfig()
-        elif not time_marginalization:
-            time_marginalization = None
-
-        if isinstance(phase_marginalization, dict):
-            phase_marginalization = PhaseMargConfig(**phase_marginalization)
-        elif phase_marginalization is True:
-            phase_marginalization = PhaseMargConfig()
-        elif phase_marginalization is None or phase_marginalization is False:
-            phase_marginalization = None
-        elif not isinstance(phase_marginalization, PhaseMargConfig):
-            # A wrong value would not fail later, so "false" would switch phase
-            # marginalization on.
-            raise ValueError(
-                "phase_marginalization must be None, a bool, a dict or a PhaseMargConfig."
-            )
-
-        if isinstance(distance_marginalization, dict):
-            distance_marginalization = DistanceMargConfig(**distance_marginalization)
-        elif not distance_marginalization:
-            distance_marginalization = None
-        elif distance_marginalization is True:
-            raise ValueError(
-                "distance_marginalization=True is not supported because "
-                "`distance_prior` has no default.  Pass a dict with `distance_prior` "
-                "or a DistanceMargConfig instance instead."
-            )
-
-        # --------------------------------------------------------------
-        # Marginalization flags
-        # --------------------------------------------------------------
-
-        self.time_marginalization = time_marginalization is not None
-        self.phase_marginalization = phase_marginalization is not None
-        self.distance_marginalization = distance_marginalization is not None
-
-        if self.time_marginalization and self.distance_marginalization:
-            raise NotImplementedError(
-                "Joint time + distance marginalization is not yet supported."
-            )
-
-        if time_marginalization is not None:
-            self._init_time_marginalization(time_marginalization)
-        if self.phase_marginalization:
-            self._init_phase_marginalization()
-        if distance_marginalization is not None:
-            self._init_distance_marginalization(distance_marginalization)
+        self.marginalization = self._prepare_marginalization(marginalizations)
 
     # ------------------------------------------------------------------
     # Direct evaluation
@@ -691,15 +626,12 @@ class TransientLikelihoodFD(SingleEventLikelihood):
     ) -> FloatScalar:
         """Core likelihood computation from a physical-distance sky-frame waveform."""
 
-        # --------------------------------------------------------------
-        # Choose accumulation type based on flags
-        # --------------------------------------------------------------
-
-        if self.time_marginalization:
-            # Per-frequency complex array for FFT-based time marginalization
-            complex_d_inner_h = jnp.zeros(len(self.frequencies), dtype=jnp.complex128)
-            log_likelihood: FloatScalar = jnp.zeros(())
-
+        if self.marginalized_parameter_names:
+            # Inner products of the data and the template, and of the template.
+            per_frequency = "frequency" in self.marginalization.inner_product_axes
+            shape = (len(self.frequencies),) if per_frequency else ()
+            d_inner_h = jnp.zeros(shape, dtype=jnp.complex128)
+            h_inner_h: FloatScalar = jnp.zeros(())
             for i, ifo in enumerate(self.detectors):
                 frequencies, fd_data, psd = self.detector_data_in_frequency_range(i)
                 waveform_sky_ifo = {
@@ -711,54 +643,14 @@ class TransientLikelihoodFD(SingleEventLikelihood):
                     waveform_sky_ifo,
                     params,
                 )
-                complex_d_inner_h = complex_d_inner_h.at[self.frequency_indices[i]].add(
-                    4 * h_dec * jnp.conj(fd_data) / psd * self.df
-                )
-                optimal_SNR = inner_product(h_dec, h_dec, psd, self.df)
-                log_likelihood += -optimal_SNR / 2
-
-            if self.phase_marginalization:
-                # joint time + phase marginalization
-                log_likelihood += self._reduce_phase_time(complex_d_inner_h)
-            else:
-                # time only marginalization
-                log_likelihood += self._reduce_time(complex_d_inner_h)
-            return log_likelihood
-
-        elif self.phase_marginalization or self.distance_marginalization:
-            # Need complex or real accumulation across detectors
-            complex_d_inner_h: ComplexScalar = jnp.zeros((), dtype=jnp.complex128)
-            match_filter_snr: FloatScalar = jnp.zeros(())
-            optimal_snr: FloatScalar = jnp.zeros(())
-
-            for i, ifo in enumerate(self.detectors):
-                frequencies, fd_data, psd = self.detector_data_in_frequency_range(i)
-                waveform_sky_ifo = {
-                    key: waveform_sky[key][self.frequency_indices[i]]
-                    for key in waveform_sky
-                }
-                h_dec = ifo.fd_response(
-                    frequencies,
-                    waveform_sky_ifo,
-                    params,
-                )
-                if self.phase_marginalization:
-                    complex_d_inner_h += complex_inner_product(
-                        h_dec, fd_data, psd, self.df
+                if per_frequency:
+                    d_inner_h = d_inner_h.at[self.frequency_indices[i]].add(
+                        4 * h_dec * jnp.conj(fd_data) / psd * self.df
                     )
                 else:
-                    match_filter_snr += inner_product(h_dec, fd_data, psd, self.df)
-                optimal_snr += inner_product(h_dec, h_dec, psd, self.df)
-
-            if self.phase_marginalization and self.distance_marginalization:
-                # joint phase + distance marginalization
-                return self._reduce_phase_distance(complex_d_inner_h, optimal_snr)
-            elif self.phase_marginalization:
-                # phase only marginalization
-                return self._reduce_phase(complex_d_inner_h, optimal_snr)
-            else:
-                # distance only marginalization
-                return self._reduce_distance(match_filter_snr, optimal_snr)
+                    d_inner_h += complex_inner_product(fd_data, h_dec, psd, self.df)
+                h_inner_h += inner_product(h_dec, h_dec, psd, self.df)
+            return self.marginalization.marginalize(d_inner_h, h_inner_h)
 
         else:
             # No marginalization
@@ -774,212 +666,10 @@ class TransientLikelihoodFD(SingleEventLikelihood):
                     waveform_sky_ifo,
                     params,
                 )
-                match_filter_SNR = inner_product(h_dec, fd_data, psd, self.df)
-                optimal_SNR = inner_product(h_dec, h_dec, psd, self.df)
-                log_likelihood += match_filter_SNR - optimal_SNR / 2
+                d_inner_h = inner_product(h_dec, fd_data, psd, self.df)
+                h_inner_h = inner_product(h_dec, h_dec, psd, self.df)
+                log_likelihood += d_inner_h - h_inner_h / 2
             return log_likelihood
-
-    # ------------------------------------------------------------------
-    # Time marginalization
-    # ------------------------------------------------------------------
-
-    def _init_time_marginalization(self, config: TimeMargConfig) -> None:
-        # --------------------------------------------------------------
-        # Time marginalization validation
-        # --------------------------------------------------------------
-
-        if "t_c" in self.fixed_parameters:
-            raise ValueError("Cannot have t_c fixed while marginalizing over t_c")
-        self.tc_range = config.tc_range
-        low, high = self.tc_range
-        if not bool(jnp.isfinite(low) & jnp.isfinite(high)) or not low < high:
-            raise ValueError("tc_range must contain finite, increasing bounds.")
-        time_frequency_indices = jnp.rint(self.frequencies * self.duration).astype(
-            jnp.int64
-        )
-        # Preserve the usual half-sampling-rate grid, extending it when an odd-length
-        # spectrum or a selected Nyquist bin needs one additional FFT coefficient.
-        n_fft = max(
-            max(d.data.n_time // 2 for d in self.detectors),
-            int(time_frequency_indices[-1]) + 1,
-        )
-        self.time_frequency_indices = self._static_selection(time_frequency_indices)
-        self.tc_array = jnp.fft.fftfreq(n_fft, float(self.df))
-        # In FFT order an interval spanning zero wraps around the array. Shift it
-        # first so the accepted times form a static slice instead of a gather.
-        sorted_times = jnp.fft.fftshift(self.tc_array)
-        time_indices = jnp.flatnonzero((sorted_times > low) & (sorted_times < high))
-        if len(time_indices) == 0:
-            raise ValueError(
-                "tc_range does not contain any time-marginalization samples."
-            )
-        self._time_selection = self._static_selection(time_indices)
-        grid_low = float(sorted_times[0])
-        grid_high = grid_low + 1 / float(self.df)
-        if float(low) < grid_low or float(high) > grid_high:
-            logger.warning(
-                "tc_range (%s, %s) extends beyond the time grid of the data, "
-                "(%s, %s) s, so the marginalized likelihood may be inaccurate.",
-                float(low),
-                float(high),
-                grid_low,
-                grid_high,
-            )
-        # t_c has a uniform prior over tc_range: a sample of the time grid
-        # weighs (time spacing) / (width of tc_range), and the time spacing is
-        # 1 / (n_fft * df).
-        self._log_time_weight = -jnp.log((high - low) * n_fft * float(self.df))
-
-    def _time_fft(
-        self, complex_d_inner_h: Complex[Array, " n_freq"]
-    ) -> Complex[Array, " n_time"]:
-        """Place every frequency of the likelihood on its FFT bin, zeroing unused bins."""
-        dense = jnp.zeros(len(self.tc_array), dtype=complex_d_inner_h.dtype)
-        dense = dense.at[self.time_frequency_indices].add(complex_d_inner_h)
-        return jnp.fft.fft(dense, norm="backward")
-
-    def _reduce_time(self, complex_d_inner_h: Complex[Array, " n_freq"]) -> FloatScalar:
-        """FFT-based time marginalization (real part)."""
-        fft_d_inner_h = jnp.fft.fftshift(self._time_fft(complex_d_inner_h))[
-            self._time_selection
-        ]
-        return logsumexp(fft_d_inner_h.real) + self._log_time_weight
-
-    # ------------------------------------------------------------------
-    # Phase marginalization
-    # ------------------------------------------------------------------
-
-    def _init_phase_marginalization(self) -> None:
-        # --------------------------------------------------------------
-        # Phase marginalization validation
-        # --------------------------------------------------------------
-
-        if "phase_c" in self.fixed_parameters:
-            raise ValueError(
-                "Cannot have phase_c fixed while marginalizing over phase_c"
-            )
-        self._warn_if_phase_marginalization_is_inexact()
-
-    def _reduce_phase(
-        self,
-        complex_d_inner_h: complex | ComplexScalar,
-        optimal_snr: FloatScalar,
-    ) -> FloatScalar:
-        """Phase marginalization via modified Bessel function (Thrane & Talbot 2019, Eq. 24)."""
-        return -optimal_snr / 2 + log_i0(jnp.absolute(complex_d_inner_h))
-
-    # ------------------------------------------------------------------
-    # Distance marginalization
-    # ------------------------------------------------------------------
-
-    def _init_distance_marginalization(self, config: DistanceMargConfig) -> None:
-        # --------------------------------------------------------------
-        # Distance marginalization validation
-        # --------------------------------------------------------------
-
-        distance_prior = config.distance_prior
-        n_dist_points = config.n_dist_points
-        ref_dist = config.ref_dist
-
-        if ref_dist is not None and not (jnp.isfinite(ref_dist) and ref_dist > 0):
-            raise ValueError("ref_dist must be finite and positive.")
-
-        if "d_L" in self.fixed_parameters:
-            raise ValueError("Cannot have d_L fixed while marginalising over d_L")
-
-        if list(distance_prior.parameter_names) != ["d_L"]:
-            raise ValueError(
-                f"distance_prior must be a 1D prior with parameter_names=['d_L'], "
-                f"got parameter_names={list(distance_prior.parameter_names)}."
-            )
-
-        bounds = distance_prior.get_bounds()
-        if bounds is None:
-            raise ValueError(
-                "The d_L sub-prior must have xmin and xmax attributes. "
-                "Use a bounded prior such as PowerLawPrior or UniformPrior."
-            )
-        dist_min, dist_max = bounds
-
-        if not bool(jnp.all(jnp.isfinite(jnp.asarray(bounds)))):
-            raise ValueError("The d_L prior bounds must be finite.")
-
-        if dist_min <= 0:
-            raise ValueError(
-                "The d_L prior's xmin must be > 0 (distance must be positive)"
-            )
-        if dist_max <= dist_min:
-            raise ValueError("The d_L prior's xmax must be greater than xmin")
-
-        if ref_dist is None:
-            self.ref_dist = dist_min + (dist_max - dist_min) / 2.0
-        else:
-            self.ref_dist = ref_dist
-
-        distance_grid = jnp.linspace(dist_min, dist_max, n_dist_points)
-        delta_d = (dist_max - dist_min) / (n_dist_points - 1)
-        self.scaling = self.ref_dist / distance_grid
-        if not bool(jnp.all(jnp.isfinite(self.scaling**2))):
-            raise ValueError(
-                "ref_dist must yield finite distance scaling over the prior."
-            )
-
-        log_prob_fn = jax.vmap(lambda d: distance_prior.log_prob({"d_L": d}))
-        log_w = log_prob_fn(distance_grid) + jnp.log(delta_d)
-        if log_w.shape != distance_grid.shape or jnp.iscomplexobj(log_w):
-            raise ValueError(
-                "distance_prior must return a real scalar log probability."
-            )
-        max_log_weight = jnp.max(log_w)
-        if not bool(jnp.isfinite(max_log_weight)):
-            raise ValueError(
-                "distance_prior must have finite, nonzero probability over the "
-                "distance-marginalization grid."
-            )
-        # Remove the common offset before normalization so a large finite log
-        # density cannot erase the relative weights through cancellation.
-        log_w = log_w - max_log_weight
-        log_normalization = logsumexp(log_w)
-        self.log_weights = log_w - log_normalization
-
-    def _reduce_distance(
-        self, match_filter_snr: FloatScalar, optimal_snr: FloatScalar
-    ) -> FloatScalar:
-        """Distance marginalization using scaling + logsumexp."""
-        log_integrand = (
-            match_filter_snr * self.scaling
-            - 0.5 * optimal_snr * self.scaling**2
-            + self.log_weights
-        )
-        return logsumexp(log_integrand)
-
-    # ------------------------------------------------------------------
-    # Combined marginalization
-    # ------------------------------------------------------------------
-
-    def _reduce_phase_time(
-        self, complex_d_inner_h: Complex[Array, " n_freq"]
-    ) -> FloatScalar:
-        """FFT-based time + phase marginalization (Bessel-weighted FFT)."""
-        fft_d_inner_h = jnp.fft.fftshift(self._time_fft(complex_d_inner_h))[
-            self._time_selection
-        ]
-        log_i0_abs_fft = log_i0(jnp.absolute(fft_d_inner_h))
-        return logsumexp(log_i0_abs_fft) + self._log_time_weight
-
-    def _reduce_phase_distance(
-        self,
-        complex_d_inner_h: complex | ComplexScalar,
-        optimal_snr: FloatScalar,
-    ) -> FloatScalar:
-        """Phase + distance marginalization (Thrane & Talbot 2019, Eq. 79)."""
-        abs_kappa = jnp.absolute(complex_d_inner_h)
-        log_integrand = (
-            log_i0(abs_kappa * self.scaling)
-            - 0.5 * optimal_snr * self.scaling**2
-            + self.log_weights
-        )
-        return logsumexp(log_integrand)
 
 
 # ----------------------------------------------------------------------
@@ -990,8 +680,8 @@ class TransientLikelihoodFD(SingleEventLikelihood):
 class HeterodynedTransientLikelihoodFD(SingleEventLikelihood):
     """Frequency-domain likelihood using the relative-binning (heterodyne) scheme.
 
-    Optionally marginalizes over coalescence phase when ``phase_marginalization``
-    is provided.
+    Supports optional marginalization over source parameters, except those that
+    need the inner product at each frequency, such as the coalescence time.
 
     Args:
         detectors: List of detector objects containing data and metadata.
@@ -1032,10 +722,8 @@ class HeterodynedTransientLikelihoodFD(SingleEventLikelihood):
             drawn.  Required when ``reference_parameters`` is not provided.
         likelihood_transforms: Transforms mapping sampling parameters to
             likelihood parameters (e.g. mass-ratio → symmetric mass-ratio).
-        phase_marginalization: If provided, marginalize over coalescence phase
-            ``phase_c``.  Pass a [`PhaseMargConfig`][jimgw.core.single_event.likelihood.PhaseMargConfig]
-            object, a plain dict ``{}``, or ``True`` (shorthand for ``PhaseMargConfig()``).
-            ``None`` or ``False`` (default) disables phase marginalization.
+        marginalizations: Marginalizations to apply, in any order; see
+            [`jimgw.core.single_event.marginalization`][]. Defaults to none.
     """
 
     n_bins: int
@@ -1066,7 +754,7 @@ class HeterodynedTransientLikelihoodFD(SingleEventLikelihood):
         reference_waveform: Optional[Waveform] = None,
         prior: Optional[Prior] = None,
         likelihood_transforms: Optional[list[NtoMTransform]] = None,
-        phase_marginalization: Optional[Union[PhaseMargConfig, dict, bool]] = None,
+        marginalizations: Sequence[Marginalization] = (),
     ):
         super().__init__(
             detectors,
@@ -1075,22 +763,6 @@ class HeterodynedTransientLikelihoodFD(SingleEventLikelihood):
             f_min=f_min,
             f_max=f_max,
         )
-
-        # --------------------------------------------------------------
-        # Phase marginalization input validation
-        # --------------------------------------------------------------
-
-        if isinstance(phase_marginalization, dict):
-            phase_marginalization = PhaseMargConfig(**phase_marginalization)
-        elif phase_marginalization is True:
-            phase_marginalization = PhaseMargConfig()
-        elif phase_marginalization is None or phase_marginalization is False:
-            phase_marginalization = None
-        elif not isinstance(phase_marginalization, PhaseMargConfig):
-            raise ValueError(
-                "phase_marginalization must be None, a bool, a dict or a PhaseMargConfig."
-            )
-        self.phase_marginalization = phase_marginalization is not None
 
         # --------------------------------------------------------------
         # Binning validation
@@ -1141,16 +813,7 @@ class HeterodynedTransientLikelihoodFD(SingleEventLikelihood):
             jnp.searchsorted(self.frequencies, freqs) for freqs in _frequencies
         ]
 
-        # --------------------------------------------------------------
-        # Phase marginalization validation
-        # --------------------------------------------------------------
-
-        if self.phase_marginalization and "phase_c" in self.fixed_parameters:
-            raise ValueError(
-                "Cannot have phase_c fixed while marginalizing over phase_c"
-            )
-        if self.phase_marginalization:
-            self._warn_if_phase_marginalization_is_inexact()
+        self.marginalization = self._prepare_marginalization(marginalizations)
 
         # --------------------------------------------------------------
         # Heterodyne setup
@@ -1367,9 +1030,9 @@ class HeterodynedTransientLikelihoodFD(SingleEventLikelihood):
         waveform_high: dict[str, Complex[Array, " n_bins"]],
     ) -> FloatScalar:
         """Core likelihood computation from physical-distance bin-edge polarizations."""
-        log_likelihood: FloatScalar = jnp.zeros(())
-
-        complex_d_inner_h: ComplexScalar = jnp.zeros((), dtype=jnp.complex128)
+        # Inner products of the data and the template, and of the template.
+        d_inner_h: ComplexScalar = jnp.zeros((), dtype=jnp.complex128)
+        h_inner_h: FloatScalar = jnp.zeros(())
 
         # Project both edge grids together without changing waveform evaluation.
         frequencies = jnp.concatenate((self.freq_grid_low, self.freq_grid_high))
@@ -1393,25 +1056,13 @@ class HeterodynedTransientLikelihoodFD(SingleEventLikelihood):
             _data = self.summary_data[detector.name]
             A0, A1, B0, B1 = _data[0], _data[1], _data[2], _data[3]
 
-            if self.phase_marginalization:
-                complex_d_inner_h += jnp.sum(A0 * r0.conj() + A1 * r1.conj())
-                optimal_SNR = jnp.sum(
-                    B0 * (r0.real**2 + r0.imag**2)
-                    + 2 * B1 * (r0.real * r1.real + r0.imag * r1.imag)
-                )
-                log_likelihood += -optimal_SNR.real / 2
-            else:
-                match_filter_SNR = jnp.sum(A0 * r0.conj() + A1 * r1.conj())
-                optimal_SNR = jnp.sum(
-                    B0 * (r0.real**2 + r0.imag**2)
-                    + 2 * B1 * (r0.real * r1.real + r0.imag * r1.imag)
-                )
-                log_likelihood += (match_filter_SNR - optimal_SNR / 2).real
+            d_inner_h += jnp.sum(A0 * r0.conj() + A1 * r1.conj()).conj()
+            h_inner_h += jnp.sum(
+                B0 * (r0.real**2 + r0.imag**2)
+                + 2 * B1 * (r0.real * r1.real + r0.imag * r1.imag)
+            ).real
 
-        if self.phase_marginalization:
-            log_likelihood += log_i0(jnp.absolute(complex_d_inner_h))
-
-        return log_likelihood
+        return self.marginalization.marginalize(d_inner_h, h_inner_h)
 
     # ------------------------------------------------------------------
     # Reference parameter optimization

@@ -22,10 +22,11 @@ from jimgw.core.single_event.likelihood import (
     MultibandedTransientLikelihoodFD,
     TransientLikelihoodFD,
 )
-from jimgw.core.single_event.marginalization_config import (
-    DistanceMargConfig,
-    PhaseMargConfig,
-    TimeMargConfig,
+from jimgw.core.single_event.marginalization import (
+    DistanceMarginalization,
+    Marginalization,
+    PhaseMarginalization,
+    TimeMarginalization,
 )
 from jimgw.core.transforms import NtoMTransform
 
@@ -54,9 +55,20 @@ def build_likelihood(
     ``data_cfg`` is only used when ``cfg.heterodyne.reference_parameters.type =
     "injection"`` — it must be an ``InjectionDataConfig`` in that case.
     """
-    phase_marg = None
+    marginalizations: list[Marginalization] = []
     if cfg.phase_marginalization:
-        phase_marg = PhaseMargConfig()
+        marginalizations.append(PhaseMarginalization())
+    if cfg.time_marginalization is not None:
+        marginalizations.append(TimeMarginalization(cfg.time_marginalization.tc_range))
+    if cfg.distance_marginalization is not None:
+        dist_combined = build_prior(cfg.distance_marginalization.distance_prior)
+        marginalizations.append(
+            DistanceMarginalization(
+                dist_combined.base_prior[0],
+                n_dist_points=cfg.distance_marginalization.n_dist_points,
+                ref_dist=cfg.distance_marginalization.ref_dist,
+            )
+        )
 
     fixed_params = cfg.fixed_parameters if cfg.fixed_parameters else None
 
@@ -71,12 +83,8 @@ def build_likelihood(
             optimizer_popsize = ref_cfg.popsize
             optimizer_n_steps = ref_cfg.n_steps
             optimizer_target = ref_cfg.target
-            # Phase-marginalised heterodyned likelihood with the optimizer: the
-            # optimizer needs phase_c in the prior to search over it, but the
-            # user should not have to (and must not) include it themselves since
-            # it is a marginalised parameter.  Add a default Uniform(0, 2π)
-            # component here; the caller's `prior` (without phase_c) is still
-            # passed to Jim.__init__ unchanged.
+            # The optimizer also searches over the marginalized parameters, which
+            # the prior of the sampler must not contain.
             if cfg.phase_marginalization and "phase_c" not in prior.parameter_names:
                 prior = CombinePrior(
                     list(prior.base_prior)
@@ -84,6 +92,19 @@ def build_likelihood(
                 )
                 logger.info(
                     "Added Uniform(0, 2π) prior on phase_c for optimizer reference parameter search"
+                )
+            if (
+                cfg.distance_marginalization is not None
+                and "d_L" not in prior.parameter_names
+            ):
+                distance_prior = build_prior(
+                    cfg.distance_marginalization.distance_prior
+                )
+                prior = CombinePrior(
+                    list(prior.base_prior) + list(distance_prior.base_prior)
+                )
+                logger.info(
+                    "Added the distance prior for optimizer reference parameter search"
                 )
         elif isinstance(ref_cfg, CLIProvidedRefParams):
             reference_params = ref_cfg.values
@@ -114,7 +135,7 @@ def build_likelihood(
             optimizer_target=optimizer_target,
             prior=prior,
             likelihood_transforms=likelihood_transforms,
-            phase_marginalization=phase_marg,
+            marginalizations=marginalizations,
             reference_parameters=reference_params,
         )
         logger.info(
@@ -193,28 +214,13 @@ def build_likelihood(
         )
         return likelihood
 
-    time_marg = None
-    if cfg.time_marginalization is not None:
-        time_marg = TimeMargConfig(tc_range=cfg.time_marginalization.tc_range)
-
-    dist_marg = None
-    if cfg.distance_marginalization is not None:
-        dist_combined = build_prior(cfg.distance_marginalization.distance_prior)
-        dist_marg = DistanceMargConfig(
-            distance_prior=dist_combined.base_prior[0],
-            n_dist_points=cfg.distance_marginalization.n_dist_points,
-            ref_dist=cfg.distance_marginalization.ref_dist,
-        )
-
     likelihood = TransientLikelihoodFD(
         detectors=ifos,
         waveform=waveform,
         fixed_parameters=fixed_params,
         f_min=cfg.f_min,
         f_max=cfg.f_max,
-        phase_marginalization=phase_marg,
-        time_marginalization=time_marg,
-        distance_marginalization=dist_marg,
+        marginalizations=marginalizations,
     )
     logger.info(
         "Built likelihood: f_min=%.1f, f_max=%.1f, trigger_time=%.3f",

@@ -38,16 +38,16 @@ class Posterior:
 
 
 class SamplerState(NamedTuple):
-    iteration: jax.Array
-    live: jax.Array
-    levels: jax.Array
+    iteration: jax.Array | int
+    live: jax.Array | np.ndarray
+    levels: jax.Array | np.ndarray
     history: jax.Array
-    accepts: jax.Array
+    accepts: jax.Array | np.ndarray
     log_mass: jax.Array
     log_integral: jax.Array
     remaining: jax.Array
     invalid: jax.Array
-    trace: tuple = ()
+    trace: tuple | None = ()
 
 
 def displacement(gamma, diff, jitter):
@@ -368,11 +368,41 @@ def _device_histories(levels, live_counts, rng, device):
     return np.concatenate(histories)
 
 
-def integrate(levels, live_counts, log_volume, rng, *, device=None):
+@jax.jit
+def _history_draws(meta):
+    """Use one independent key per block and a dynamic tail length."""
+    seed, index, used = meta
+    key = random.fold_in(random.key(seed, impl="threefry2x32"), index)
+    draws = random.exponential(key, (_HISTORIES, _HISTORY_BLOCK), dtype=jnp.float64)
+    return jnp.where(jnp.arange(_HISTORY_BLOCK) < used, draws, 0.0)
+
+
+def _keyed_histories(levels, live_counts, seed, device):
+    """Generate and reduce fp64 shrinkages in bounded blocks on one device."""
+    state = jax.device_put((np.zeros(_HISTORIES), np.full(_HISTORIES, -np.inf)), device)
+    for index, start in enumerate(range(0, len(levels), _HISTORY_BLOCK)):
+        used = min(_HISTORY_BLOCK, len(levels) - start)
+        cols = slice(start, start + used)
+        pad = (0, _HISTORY_BLOCK - used)
+        values, counts, meta = jax.device_put(
+            (
+                np.pad(levels[cols], pad),
+                np.pad(live_counts[cols], pad, constant_values=1),
+                np.array([seed, index, used], dtype=np.uint32),
+            ),
+            device,
+        )
+        state = _history_step(state, values, counts, _history_draws(meta))
+    return np.asarray(state[1])
+
+
+def integrate(levels, live_counts, log_volume, rng, *, device=None, history_seed=None):
     """Integrate expected shrinkage and simulate the evidence uncertainty.
 
     Set device to run the simulated shrinkage histories on that JAX device
-    in double precision. Weights and the point estimate always use NumPy.
+    in double precision. Set history_seed to use a separate Threefry stream
+    on that device for uncertainty draws instead of consuming rng.
+    Weights and the point estimate always use NumPy.
     """
 
     levels = np.asarray(levels)
@@ -391,6 +421,12 @@ def integrate(levels, live_counts, log_volume, rng, *, device=None):
     if device is not None and not jax.config.x64_enabled:
         raise ValueError("Enable JAX x64 for evidence histories")
 
+    if history_seed is not None:
+        if device is None:
+            raise ValueError("A history seed requires a device")
+        if type(history_seed) is not int or not 0 <= history_seed < 2**32:
+            raise ValueError("Expected a 32-bit history seed")
+
     def terms(loss):
         return levels + np.log(-np.expm1(-loss)) + loss - np.cumsum(loss, axis=-1)
 
@@ -403,6 +439,8 @@ def integrate(levels, live_counts, log_volume, rng, *, device=None):
                 rng.standard_exponential((_HISTORY_BATCH, len(levels))) / live_counts
             )
             simulations.extend(logsumexp(terms(losses), axis=1))
+    elif history_seed is not None:
+        simulations = _keyed_histories(levels, live_counts, history_seed, device)
     else:
         simulations = _device_histories(levels, live_counts, rng, device)
     return (
@@ -413,7 +451,18 @@ def integrate(levels, live_counts, log_volume, rng, *, device=None):
 
 
 def summarize(
-    state, lo, width, counts, *, hits, trials, rng, paired, whole_stage, device=None
+    state,
+    lo,
+    width,
+    counts,
+    *,
+    hits,
+    trials,
+    rng,
+    paired,
+    whole_stage,
+    device=None,
+    history_seed=None,
 ):
     """Integrate ordered dead and terminal live rows with their prior volumes."""
     n_live = len(state.levels)
@@ -436,7 +485,12 @@ def summarize(
     fraction = hits / trials
     log_volume = math.log(fraction) + np.log(width.astype(float)).sum()
     weights, log_z, spread = integrate(
-        saved[:, -1].astype(float), sizes, log_volume, rng, device=device
+        saved[:, -1].astype(float),
+        sizes,
+        log_volume,
+        rng,
+        device=device,
+        history_seed=history_seed,
     )
     return Posterior(
         lo + width * saved[:, :-1],

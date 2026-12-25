@@ -178,6 +178,9 @@ def sample(
     trace_walkers=False,
     paired=False,
     transition_kernel=None,
+    device_draws=False,
+    stage_clock=None,
+    _initial_draw=None,
 ):
     """Integrate a scalar JAX log density in physical coordinates, including its normalized prior.
 
@@ -238,6 +241,30 @@ def sample(
             raise ValueError("Native walk requires fixed moves per stage")
         if isinstance(transition_kernel, Walk) and transition_kernel.fast:
             fast_walk = transition_kernel
+    if _initial_draw is not None and (
+        fast_walk is None
+        or not callable(_initial_draw)
+        or not (
+            fast_walk.target.startswith("aligned_stage_cpu_fast_")
+            or (
+                fast_walk.target.startswith("aligned_stage_cuda_fast_")
+                and jax.default_backend() == "gpu"
+                and jax.config.jax_default_device is None
+                and jax.config.x64_enabled
+                and not jax.config.jax_disable_jit
+            )
+        )
+    ):
+        raise ValueError(
+            "Prepared initial draws require a fast CPU stage or CUDA stage"
+        )
+    if type(device_draws) is not bool or (
+        device_draws
+        and (fast_walk is None or seed + 1 >= 2**32 or not jax.config.x64_enabled)
+    ):
+        raise ValueError(
+            "device_draws requires a fast fp64-enabled walk and a 32-bit history seed"
+        )
     lo, hi = box.astype(dtype).T
     width = hi - lo
     if not np.all(np.isfinite(width) & (width > 0)) or not np.all(
@@ -292,10 +319,17 @@ def sample(
     hits = trials = 0
     whole_stage = getattr(transition_kernel, "whole_stage", False)
     for i in range(250):
+        if stage_clock is not None:
+            stage_clock("draw")
         if whole_stage:
             # The native stage uses the reference's successive split keys.
             initial, draw = random.split(initial)
-            u = random.uniform(draw, (4 * n_live, len(box)), dtype)
+            if _initial_draw is None:
+                u = random.uniform(draw, (4 * n_live, len(box)), dtype)
+            else:
+                u = _initial_draw(draw)
+                if u.shape != (4 * n_live, len(box)) or u.dtype != dtype:
+                    raise ValueError("Wrong prepared draw shape or precision")
         else:
             u = initial_batch(initial, i, n_live, len(box), dtype)
         values = np.asarray(execute("initial", initialize, u))
@@ -336,6 +370,8 @@ def sample(
         and state.history.device.platform == "gpu"
     ):
         device = state.history.device
+    if device_draws and device is None:
+        raise ValueError("device_draws requires a GPU walk")
     return engine.summarize(
         state,
         lo,
@@ -347,4 +383,5 @@ def sample(
         paired=paired,
         whole_stage=whole_stage,
         device=device,
+        history_seed=seed + 1 if device_draws else None,
     )

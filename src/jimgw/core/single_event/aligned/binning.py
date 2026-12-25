@@ -35,18 +35,16 @@ def _usable(fid, weights, allow_cutoff):
     return np.any(active & (weights > 0))
 
 
-def _moment_inputs(fid, weights, data, basis, idx, allow_cutoff):
-    fid = np.asarray(fid)
+def _fixed_inputs(n, weights, data, basis, idx):
+    """Check all fiducial-independent inputs before forming any products."""
     weights = np.asarray(weights)
     data = np.asarray(data)
     basis = np.asarray(basis)
     idx = np.asarray(idx)
-    n = len(fid)
     if (
-        fid.shape != (n,)
-        or n < 2
-        or data.shape != fid.shape
-        or weights.shape != fid.shape
+        n < 2
+        or data.shape != (n,)
+        or weights.shape != (n,)
         or basis.ndim != 2
         or len(basis) != n
         or not basis.size
@@ -60,12 +58,74 @@ def _moment_inputs(fid, weights, data, basis, idx, allow_cutoff):
         or np.any(weights < 0)
         or weights[-1] <= 0
         or np.any((weights[:-1] > 0) & (weights[1:] == 0))
-        or not np.isfinite([fid, weights, data]).all()
+        or not np.isfinite(weights).all()
+        or not np.isfinite(data).all()
         or not np.isfinite(basis).all()
+    ):
+        raise ValueError("Invalid adaptive bin inputs")
+    return weights, data, basis, idx
+
+
+def _check_fiducial(fid, weights, allow_cutoff):
+    if (
+        fid.shape != weights.shape
+        or not np.isfinite(fid).all()
         or not _usable(fid, weights, allow_cutoff)
     ):
         raise ValueError("Invalid adaptive bin inputs")
+
+
+def _moment_inputs(fid, weights, data, basis, idx, allow_cutoff):
+    fid = np.asarray(fid)
+    weights, data, basis, idx = _fixed_inputs(len(fid), weights, data, basis, idx)
+    _check_fiducial(fid, weights, allow_cutoff)
     return fid, weights, data, basis, idx
+
+
+def _detector_products(band, idx):
+    """Bind immutable conditioned detector arrays only for this fast run."""
+    groups = (band.weights, band.data, band.basis)
+    if (
+        not isinstance(band, dense.Band)
+        or not band.weights
+        or any(type(group) is not tuple for group in groups)
+        or not all(isinstance(a, jax.Array) for group in groups for a in group)
+    ):
+        raise ValueError("Expected fixed JAX detector arrays")
+    products = []
+    for w, d, basis in zip(*groups, strict=True):
+        weights, data, _, _ = _fixed_inputs(len(band.grid), w, d, basis, idx)
+        products.append((weights, weights * np.conj(data)))
+    return tuple(products)
+
+
+def _detector_signature(model):
+    """Detect edits of the caller's mutable settings between pilots."""
+    s = model.settings
+    names = tuple(s["detectors"])
+    sky = s["truth"] if s["lambda_max"] is not None else {}
+
+    def array_key(value):
+        array = np.asarray(value)
+        return array.dtype.str, array.shape, array.tobytes()
+
+    return (
+        s["waveform"],
+        sky.get("ra"),
+        sky.get("dec"),
+        names,
+        s["gps"],
+        s["start"],
+        s["lambda_max"],
+        s["df"],
+        s["f_ref"],
+        model.bounds.tobytes(),
+        tuple(
+            array_key(s["calibration"][name][key])
+            for name in names
+            for key in ("f", "mu_A", "mu_phi", "sigma_A", "sigma_phi")
+        ),
+    )
 
 
 def moments(fid, weights, data, basis, idx, *, allow_cutoff=False):
@@ -390,10 +450,9 @@ def detector_fiducials(
     return fid
 
 
-def _fast_bin_summaries(model, fid, amp_full, phase_full, times, idx):
-    """Build compact per-bin relative-binning summaries and effective log-frequencies."""
-    band = model.band
-    f_full = np.asarray(band.grid, dtype=np.float64)
+def _fast_geometry(grid_hz, idx):
+    """Grid-only interpolation fractions and log frequencies for the fast walk."""
+    f_full = np.asarray(grid_hz, dtype=np.float64)
     n_full = len(f_full)
     grid = np.arange(n_full)
     owner = np.searchsorted(idx[1:-1], grid, side="right")
@@ -401,14 +460,33 @@ def _fast_bin_summaries(model, fid, amp_full, phase_full, times, idx):
     om = 1.0 - u
     log_f_full = np.log(f_full)
     log_f_mid = 0.5 * (log_f_full[idx[:-1]] + log_f_full[idx[1:]])
+    return u, om, log_f_full, log_f_mid
+
+
+def _fast_bin_summaries(
+    model, fid, amp_full, phase_full, times, idx, *, geometry=None, products=None
+):
+    """Rebuild the moments and effective log frequencies for this fiducial."""
+    band = model.band
+    if geometry is None:
+        geometry = _fast_geometry(band.grid, idx)
+    u, om, log_f_full, log_f_mid = geometry
     bins_ab = []
     bins_uv = []
     log_f_eff = []
-    for h, w, d, basis in zip(fid, band.weights, band.data, band.basis, strict=True):
-        _, w_np, d_np, _, _ = _moment_inputs(
-            h, w, d, basis, idx, model.settings["lambda_max"] is None
-        )
-        m = w_np * np.conj(d_np) * h
+    cutoff = model.settings["lambda_max"] is None
+    if products is None:
+        rows = zip(band.weights, band.data, band.basis, strict=True)
+    else:
+        rows = products
+    for h, row in zip(fid, rows, strict=True):
+        if products is None:
+            _, w_np, d_np, _, _ = _moment_inputs(h, *row, idx, cutoff)
+            weighted = w_np * np.conj(d_np)
+        else:
+            w_np, weighted = row[0], row[1]
+            _check_fiducial(h, w_np, cutoff)
+        m = weighted * h
         alpha = np.add.reduceat(m * om, idx[:-1])
         beta = np.add.reduceat(m * u, idx[:-1])
         bins_ab.append(np.column_stack([alpha.real, alpha.imag, beta.real, beta.imag]))
@@ -429,6 +507,22 @@ def _pilot_inputs(model, fiducial, compiled_fiducial, waveform_kernel, parts):
     if model.product_kernel is not None:
         raise ValueError("Binned pilots require portable dense products")
     idx = phase_edges(model.band.grid, tidal=model.settings["lambda_max"] is not None)
+    return _evaluate_pilot(
+        model, fiducial, compiled_fiducial, waveform_kernel, parts, idx
+    )
+
+
+def _evaluate_pilot(
+    model,
+    fiducial,
+    compiled_fiducial,
+    waveform_kernel,
+    parts,
+    idx,
+    *,
+    geometry=None,
+    products=None,
+):
     if len(idx) == len(model.band.grid):
         return idx, None
     fid_kwargs = {}
@@ -456,11 +550,71 @@ def _pilot_inputs(model, fiducial, compiled_fiducial, waveform_kernel, parts):
     ):
         return idx, None
     summary = (
-        _fast_bin_summaries(model, fid, amp_full, phase_full, times, idx)
+        _fast_bin_summaries(
+            model,
+            fid,
+            amp_full,
+            phase_full,
+            times,
+            idx,
+            geometry=geometry,
+            products=products,
+        )
         if parts
         else None
     )
     return idx, (fid, cutoff, summary)
+
+
+def _bind_fast_pilot(
+    model, waveform_kernel, *, reuse_stage_inputs=False, signature=None, with_grid=False
+):
+    """Bind the frequency geometry for one fast run without caching any model globally."""
+    if model.product_kernel is not None:
+        raise ValueError("Binned pilots require portable dense products")
+    grid = np.array(model.band.grid, copy=True)
+    tidal = model.settings["lambda_max"] is not None
+    idx = phase_edges(grid, tidal=tidal)
+    if len(idx) == len(grid):
+        raise ValueError("No usable binned likelihood")
+    geometry = _fast_geometry(grid, idx)
+    edge_grid = model.band.grid[idx]
+    band = model.band
+    products = None
+    if reuse_stage_inputs:
+        if signature is None:
+            signature = _detector_signature(model)
+        products = _detector_products(band, idx)
+
+    def prepare(fiducial):
+        if products is not None and (
+            model.band is not band or _detector_signature(model) != signature
+        ):
+            raise ValueError("Changed detector inputs during fast sampling")
+        current = model.band.grid
+        if (
+            current.dtype != grid.dtype
+            or (model.settings["lambda_max"] is not None) != tidal
+            or not np.array_equal(grid, np.asarray(current))
+        ):
+            raise ValueError(
+                "Changed frequency grid or binning mode during fast sampling"
+            )
+        _, inputs = _evaluate_pilot(
+            model,
+            fiducial,
+            False,
+            waveform_kernel,
+            True,
+            idx,
+            geometry=geometry,
+            products=products,
+        )
+        if inputs is None:
+            raise ValueError("No usable binned likelihood")
+        return edge_grid, inputs[2]
+
+    return (prepare, edge_grid) if with_grid else prepare
 
 
 def fast_pilot(model, fiducial, waveform_kernel):

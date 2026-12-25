@@ -30,7 +30,7 @@ ripple_native = pytest.importorskip(
 BACKEND = "cuda" if jax.default_backend() == "gpu" else "cpu"
 
 
-def _detector_band(*, tidal=False, sites=2):
+def _detector_band(*, tidal=False, sites=2, offset=2.0):
     if tidal:
         f = np.arange(30.0, 512.0, 0.5, dtype=np.float64)
         df = 0.5
@@ -55,7 +55,7 @@ def _detector_band(*, tidal=False, sites=2):
         "detectors": names,
         "calibration": {d: make_cal(i) for i, d in enumerate(names, 1)},
         "gps": 1126259462.4,
-        "start": 1126259460.4,
+        "start": 1126259462.4 - offset,
         "waveform": "IMRPhenomD_NRTidalv2" if tidal else "IMRPhenomD",
         "f_ref": 30.0 if tidal else 20.0,
         "phase_c": 0.0,
@@ -234,10 +234,7 @@ def test_exact_strict_invalid_shift(fast_lib):
         native.exact_likelihood(model, target)
 
 
-@pytest.mark.parametrize(
-    ("tidal", "sites"),
-    [(False, 2), (True, 2)] + ([(True, 3)] if BACKEND == "cuda" else []),
-)
+@pytest.mark.parametrize(("tidal", "sites"), [(False, 2), (True, 2), (True, 3)])
 def test_fast_walk_and_stage(fast_lib, tidal, sites, monkeypatch):
     """Check fast native walk scoring and end-to-end staged.run convergence."""
     settings, f, data, psd, truth = _detector_band(tidal=tidal, sites=sites)
@@ -342,7 +339,7 @@ def test_fast_walk_and_stage(fast_lib, tidal, sites, monkeypatch):
     for count in (1, 5 - sites):
         idx = np.arange(count) % sites
         # A two-site table cannot be padded to three, or vice versa.
-        bad_tag = BACKEND == "cuda" and count != 1
+        bad_tag = count != 1
         wrong_sites = walk._replace(
             data=walk.data[idx],
             sigma=walk.sigma[idx],
@@ -523,8 +520,16 @@ def test_three_site_tables(edges):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("sampler_type", ["lightning", "aligned"])
-def test_aligned_cli_posterior(tmp_path, sampler_type, monkeypatch):
+@pytest.mark.parametrize(
+    ("sampler_type", "tidal", "optimized"),
+    [
+        ("lightning", False, False),
+        ("aligned", False, False),
+        ("lightning", False, True),
+        ("lightning", True, True),
+    ],
+)
+def test_aligned_cli_posterior(tmp_path, sampler_type, tidal, optimized, monkeypatch):
     """Run a complete small event from TOML through the native sampler."""
     import json
     import tomllib
@@ -534,7 +539,9 @@ def test_aligned_cli_posterior(tmp_path, sampler_type, monkeypatch):
 
     from jimgw.cli import app
 
-    settings, f, data, psd, _ = _detector_band()
+    settings, f, data, psd, _ = _detector_band(
+        tidal=tidal, sites=3 if tidal else 2, offset=1.0
+    )
     monkeypatch.setenv("JIM_NATIVE_CACHE_DIR", str(tmp_path / "cache"))
     builds = []
     run = subprocess.run
@@ -547,17 +554,38 @@ def test_aligned_cli_posterior(tmp_path, sampler_type, monkeypatch):
     monkeypatch.setattr(subprocess, "run", track)
     config = tmp_path / "event.toml"
     runner = CliRunner()
-    init = runner.invoke(app, ["--init", str(config), "--profile", "aligned-bbh"])
+    init = runner.invoke(
+        app,
+        ["--init", str(config), "--profile", f"aligned-{'bns' if tidal else 'bbh'}"],
+    )
     assert init.exit_code == 0, init.output
     raw = tomllib.loads(config.read_text())
     raw["sampler"]["type"] = sampler_type
     raw["data"].update(trigger_time=settings["gps"], start_time=settings["start"])
     raw["prior"] = settings["bounds"]
+    if tidal:
+        raw["prior"].update(settings["truth"], lambda_max=settings["lambda_max"])
     raw["seed"] = 5
     stage = {"live": 24, "delete": 6, "steps": 8}
     raw["sampler"].update(
         backend=BACKEND, pilot=stage, final=stage, dlogz=2.0, max_iter=300, chunk_size=6
     )
+    options = {"correction_tables", "fixed_prior_batch"} if optimized else set()
+    if optimized and not tidal:
+        options |= {"final_edge_fit"}
+    if optimized and BACKEND == "cuda":
+        options |= {"device_draws"}
+    elif optimized:
+        options |= {
+            "native_search",
+            "overlap_cpu_setup",
+            "overlap_initial_compile",
+            "shared_initial_shape",
+            "reuse_bin_geometry",
+            "compiled_refit_delays",
+        }
+        options |= {"fixed_export_batch"} if tidal else set()
+    raw["sampler"]["options"] = dict.fromkeys(sorted(options), True)
     config.write_text(tomli_w.dumps(raw))
     arrays = {"grid": f}
     for d in settings["detectors"]:
@@ -572,8 +600,8 @@ def test_aligned_cli_posterior(tmp_path, sampler_type, monkeypatch):
     report = json.loads((out / "summary.json").read_text())
     assert report["backend"] == BACKEND
     assert report["dense_draws"] == 5000
-    assert len(report["stages"]) == 3
-    assert [s["schedule"] for s in report["stages"]] == [stage] * 3
+    assert {name for name, value in report["options"].items() if value} == options
+    assert [s["schedule"] for s in report["stages"]] == [stage] * (2 if tidal else 3)
     assert (out / "config.toml").read_bytes() == config.read_bytes()
     with np.load(out / "posterior.npz", allow_pickle=False) as rows:
         assert rows["count"].sum() == 5000

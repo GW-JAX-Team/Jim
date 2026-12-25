@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 #include "xla/ffi/api/ffi.h"
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
@@ -199,12 +200,14 @@ EXACT_LOCAL void exact_prepare_candidate(const double* pt, const double* cfg, co
 
 constexpr int kExactTile = 128;
 
-__global__ void exact_likelihood_cuda(const double* points, const double* cfg, const double* meta,
+template<bool Factored, bool Common>
+__device__ __forceinline__ void exact_device(const double* points, const double* cfg, const double* meta,
                                       const double* freq, const double* data, const double* weight,
                                       const double* basis, const double* sigma, const double* rd,
                                       const double* damp, int64_t rows, int64_t nf, int sites,
                                       double* out) {
   __shared__ double coeff[81];
+  __shared__ ripple_native::MassPowers mass;
   __shared__ double beams[9];
   __shared__ double h0[kExactTile][2];
   __shared__ double prod[kExactTile][3];
@@ -217,6 +220,7 @@ __global__ void exact_likelihood_cuda(const double* points, const double* cfg, c
 
   if (tid == 0) {
     exact_prepare_candidate(points + 10 * row, cfg, meta, rd, damp, sites, coeff, beams);
+    if constexpr (Factored) mass = ripple_native::mass_powers(coeff, cfg[22] != 0.0);
   }
   __syncthreads();
 
@@ -229,7 +233,12 @@ __global__ void exact_likelihood_cuda(const double* points, const double* cfg, c
     const int count = (nf - base < kExactTile) ? int(nf - base) : kExactTile;
     if (tid < count) {
       double amp, phase;
-      ripple_native::point(coeff, tidal, freq[base + tid], amp, phase);
+      if constexpr (Factored) {
+        const double* column = freq + base + tid;
+        ripple_native::point<true, true>(coeff, tidal, *column, amp, phase, &mass, column, int(nf));
+      } else {
+        ripple_native::point(coeff, tidal, freq[base + tid], amp, phase);
+      }
       h0[tid][0] = amp;
       h0[tid][1] = phase;
     }
@@ -252,9 +261,11 @@ __global__ void exact_likelihood_cuda(const double* points, const double* cfg, c
         prod[tid][2] = w * (hr * hr + hi * hi);
       }
       // Coalesced load of basis tile (count x 10 doubles).
-      const double* bbase = basis + (d * nf + base) * kExactNodes;
-      for (int idx = tid; idx < count * kExactNodes; idx += kExactTile) {
-        btile[idx / kExactNodes][idx % kExactNodes] = bbase[idx];
+      if (!Common || d == 0) {
+        const double* bbase = basis + (d * nf + base) * kExactNodes;
+        for (int idx = tid; idx < count * kExactNodes; idx += kExactTile) {
+          btile[idx / kExactNodes][idx % kExactNodes] = bbase[idx];
+        }
       }
       __syncthreads();
 
@@ -292,6 +303,116 @@ __global__ void exact_likelihood_cuda(const double* points, const double* cfg, c
   if (tid == 0) {
     out[row] = exact_marginalise_10(sites, moments, sigma, meta[3] == 1.0);
   }
+}
+
+template<bool Factored>
+__global__ void exact_likelihood_cuda(const double* points, const double* cfg, const double* meta,
+                                      const double* freq, const double* data, const double* weight,
+                                      const double* basis, const double* sigma, const double* rd,
+                                      const double* damp, int64_t rows, int64_t nf, int sites,
+                                      double* out) {
+  exact_device<Factored, false>(points, cfg, meta, freq, data, weight, basis, sigma,
+                                     rd, damp, rows, nf, sites, out);
+}
+
+#include "aligned_cubic.h"
+
+// One complete block per point. All threads take the same branch before
+// any barriers. An invalid active count poisons the entire result.
+__device__ __forceinline__ bool active_correction_row(const double* meta, double* out) {
+  const double n = meta[4];
+  if (n >= 1.0 && n <= gridDim.x && n == int(n) && blockIdx.x < n)
+    return true;
+  if (threadIdx.x == 0) out[blockIdx.x] = NAN;
+  return false;
+}
+
+// The compact handler is separate so the original CUDA kernels keep
+// their shared-memory layout and arithmetic.
+__global__ void __launch_bounds__(128, 3) cubic_exact_cuda(
+    const double* points, const double* cfg, const double* meta, const double* freq,
+    const double* data, const double* weight, const double* basis, const double* sigma,
+    const double* rd, const double* damp, int nf, int tiles, bool counted, double* out) {
+  if (counted && !active_correction_row(meta, out)) return;
+  static_assert(kExactTile == cubic::tile && kExactPerDet == cubic::moments);
+  __shared__ double coeff[81];
+  __shared__ ripple_native::MassPowers mass;
+  __shared__ double beams[9];
+  __shared__ double products[3][3 * kExactTile];
+  __shared__ double values[5 * kExactTile];
+  __shared__ double sums[3 * kExactPerDet];
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const double* inverse = basis + 4 * nf;
+  const double* directory = inverse + 100;
+  const bool tidal = cfg[22] != 0.;
+  if (tid == 0) {
+    exact_prepare_candidate(points + 10 * row, cfg, meta, rd, damp, 3, coeff, beams);
+    mass = ripple_native::mass_powers(coeff, tidal);
+  }
+  for (int i = tid; i < 3 * kExactPerDet; i += kExactTile) sums[i] = 0.;
+  __syncthreads();
+
+  int base = 0;
+  for (int t = 0; t < tiles; ++t) {
+    int count, first;
+    // The entire block reads the same directory entry and exits together.
+    if (!cubic::parse(directory + 4*t, base, nf - base, count, first)) {
+      if (tid == 0) out[row] = NAN;
+      return;
+    }
+    if (tid < count) {
+      const int k = base + tid;
+      values[5*tid] = 1.;
+      for (int i = 0; i < 4; ++i) values[5*tid + i + 1] = basis[4*k + i];
+      double amp, phase;
+      ripple_native::point<true, true>(coeff, tidal, freq[k], amp, phase, &mass, freq + k, nf);
+      for (int d = 0; d < 3; ++d) {
+        const double* b = beams + 3*d;
+        double sn, cs;
+        sincos(phase - 6.2831853071795864769 * freq[k] * b[2], &sn, &cs);
+        const double hr = amp * (cs * b[0] - sn * b[1]);
+        const double hi = amp * (sn * b[0] + cs * b[1]);
+        const double w = weight[d * nf + k];
+        const double* dk = data + 2 * (d * nf + k);
+        products[d][3*tid] = w * (dk[0] * hr + dk[1] * hi);
+        products[d][3*tid + 1] = w * (dk[0] * hi - dk[1] * hr);
+        products[d][3*tid + 2] = w * (hr * hr + hi * hi);
+      }
+    }
+    __syncthreads();
+    const int site = tid / 32;
+    const int lane = tid % 32;
+    if (site < 3 && lane < cubic::terms)
+      cubic::accumulate(sums + site * kExactPerDet, products[site], values, count, first, lane);
+    __syncthreads();
+    base += count;
+  }
+  if (base != nf) {
+    if (tid == 0) out[row] = NAN;
+    return;
+  }
+
+  // All frequency tiles are consumed. Recycle the product storage.
+  if (tid < 100)
+    for (int d = 0; d < 3; ++d)
+      cubic::right(sums + d * kExactPerDet, inverse, products[d], tid);
+  __syncthreads();
+  if (tid < 100)
+    for (int d = 0; d < 3; ++d)
+      cubic::restore(sums + d * kExactPerDet, inverse, products[d], tid);
+  __syncthreads();
+  if (tid == 0) out[row] = exact_marginalise_10(3, sums, sigma, meta[3] == 1.);
+}
+
+__global__ void __launch_bounds__(128, 3) shared_exact_cuda(const double* points, const double* cfg, const double* meta,
+                                      const double* freq, const double* data, const double* weight,
+                                      const double* basis, const double* sigma, const double* rd,
+                                      const double* damp, int64_t rows, int64_t nf, int sites,
+                                      bool counted, double* out) {
+  if (counted && !active_correction_row(meta, out)) return;
+  exact_device<true, true>(points, cfg, meta, freq, data, weight, basis, sigma,
+                                     rd, damp, rows, nf, sites, out);
 }
 
 #else
@@ -348,31 +469,59 @@ inline double exact_likelihood_cpu_row(const double* pt, const double* cfg, cons
 
 #endif
 
+template<typename Frequencies, bool Common = false, bool Local = false, bool Counted = false>
 ffi::Error exact_call(
 #ifdef __CUDACC__
     cudaStream_t stream,
 #endif
-    Matrix points, ExactVec config, ExactVec meta, ExactVec freq, ComplexRows data, Matrix weight,
+    Matrix points, ExactVec config, ExactVec meta, Frequencies freq, ComplexRows data, Matrix weight,
     Network basis, Matrix sigma, ExactVec rd, ExactVec damp, ffi::Result<ExactVec> out) {
+  static_assert(!Counted || Common);
   const auto rows = points.dimensions()[0];
-  const auto nf = freq.dimensions()[0];
+  constexpr bool factored = std::is_same_v<Frequencies, Matrix>;
+  const auto nf = freq.dimensions()[factored ? 1 : 0];
+  if constexpr (factored) {
+    // ripple uses signed int offsets through 8 * nf from the first row.
+    if (freq.dimensions()[0] != 9 || nf > INT32_MAX / 8)
+      return ffi::Error::InvalidArgument("Invalid exact frequency power table");
+  }
   const auto sites = data.dimensions()[0];
   if (rows < 1 || rows > 65535 || nf < 2 || sites < 1 || sites > 3 ||
+      (Common && sites != 3) ||
       points.dimensions()[1] != 10 || config.dimensions()[0] != 44 + 13 * sites ||
-      meta.dimensions()[0] != 4 || data.dimensions()[1] != nf ||
+      meta.dimensions()[0] != (Counted ? 5 : 4) || data.dimensions()[1] != nf ||
       weight.dimensions()[0] != sites || weight.dimensions()[1] != nf ||
-      basis.dimensions()[0] != sites || basis.dimensions()[1] != nf ||
-      basis.dimensions()[2] != kExactNodes || sigma.dimensions()[0] != 2 * sites ||
+      basis.dimensions()[0] != (Common ? 1 : sites) ||
+      (!Local && (basis.dimensions()[1] != nf || basis.dimensions()[2] != kExactNodes)) ||
+      (Local && (basis.dimensions()[2] != 4 ||
+                 basis.dimensions()[1] < nf + 25 + (nf + 127) / 128 ||
+                 basis.dimensions()[1] > 2 * nf + 25)) ||
+      sigma.dimensions()[0] != 2 * sites ||
       sigma.dimensions()[1] != kExactNodes || rd.dimensions()[0] != ripple_native::qnm_size ||
       damp.dimensions()[0] != ripple_native::qnm_size || out->dimensions()[0] != rows)
     return ffi::Error::InvalidArgument("Inconsistent exact likelihood buffers");
 
   const double* data_d = static_cast<const double*>(data.untyped_data());
 #ifdef __CUDACC__
-  exact_likelihood_cuda<<<int(rows), kExactTile, 0, stream>>>(
-      points.typed_data(), config.typed_data(), meta.typed_data(), freq.typed_data(), data_d,
-      weight.typed_data(), basis.typed_data(), sigma.typed_data(), rd.typed_data(),
-      damp.typed_data(), rows, nf, int(sites), out->typed_data());
+  if constexpr (Local) {
+    static_assert(factored && Common);
+    const int tiles = int(basis.dimensions()[1] - nf - 25);
+    cubic_exact_cuda<<<int(rows), kExactTile, 0, stream>>>(
+        points.typed_data(), config.typed_data(), meta.typed_data(), freq.typed_data(), data_d,
+        weight.typed_data(), basis.typed_data(), sigma.typed_data(), rd.typed_data(),
+        damp.typed_data(), int(nf), tiles, Counted, out->typed_data());
+  } else if constexpr (Common) {
+    static_assert(factored);
+    shared_exact_cuda<<<int(rows), kExactTile, 0, stream>>>(
+        points.typed_data(), config.typed_data(), meta.typed_data(), freq.typed_data(), data_d,
+        weight.typed_data(), basis.typed_data(), sigma.typed_data(), rd.typed_data(),
+        damp.typed_data(), rows, nf, int(sites), Counted, out->typed_data());
+  } else {
+    exact_likelihood_cuda<factored><<<int(rows), kExactTile, 0, stream>>>(
+        points.typed_data(), config.typed_data(), meta.typed_data(), freq.typed_data(), data_d,
+        weight.typed_data(), basis.typed_data(), sigma.typed_data(), rd.typed_data(),
+        damp.typed_data(), rows, nf, int(sites), out->typed_data());
+  }
   const auto status = cudaGetLastError();
   if (status != cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
 #else
@@ -391,7 +540,28 @@ ffi::Error exact_call(
 
 }  // namespace
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(aligned_exact, exact_call,
+XLA_FFI_DEFINE_HANDLER_SYMBOL(aligned_exact, exact_call<ExactVec>,
     BINDING.Arg<Matrix>().Arg<ExactVec>().Arg<ExactVec>().Arg<ExactVec>().Arg<ComplexRows>()
         .Arg<Matrix>().Arg<Network>().Arg<Matrix>().Arg<ExactVec>().Arg<ExactVec>().Ret<ExactVec>());
+#ifdef __CUDACC__
+XLA_FFI_DEFINE_HANDLER_SYMBOL(aligned_exact_power, exact_call<Matrix>,
+    BINDING.Arg<Matrix>().Arg<ExactVec>().Arg<ExactVec>().Arg<Matrix>().Arg<ComplexRows>()
+        .Arg<Matrix>().Arg<Network>().Arg<Matrix>().Arg<ExactVec>().Arg<ExactVec>().Ret<ExactVec>());
+constexpr auto cubic_exact_handler = exact_call<Matrix, true, true>;
+XLA_FFI_DEFINE_HANDLER_SYMBOL(aligned_exact_shared_local, cubic_exact_handler,
+    BINDING.Arg<Matrix>().Arg<ExactVec>().Arg<ExactVec>().Arg<Matrix>().Arg<ComplexRows>()
+        .Arg<Matrix>().Arg<Network>().Arg<Matrix>().Arg<ExactVec>().Arg<ExactVec>().Ret<ExactVec>());
+constexpr auto shared_exact_handler = exact_call<Matrix, true>;
+XLA_FFI_DEFINE_HANDLER_SYMBOL(aligned_exact_shared, shared_exact_handler,
+    BINDING.Arg<Matrix>().Arg<ExactVec>().Arg<ExactVec>().Arg<Matrix>().Arg<ComplexRows>()
+        .Arg<Matrix>().Arg<Network>().Arg<Matrix>().Arg<ExactVec>().Arg<ExactVec>().Ret<ExactVec>());
+constexpr auto shared_active_handler = exact_call<Matrix, true, false, true>;
+XLA_FFI_DEFINE_HANDLER_SYMBOL(aligned_exact_shared_active, shared_active_handler,
+    BINDING.Arg<Matrix>().Arg<ExactVec>().Arg<ExactVec>().Arg<Matrix>().Arg<ComplexRows>()
+        .Arg<Matrix>().Arg<Network>().Arg<Matrix>().Arg<ExactVec>().Arg<ExactVec>().Ret<ExactVec>());
+constexpr auto cubic_active_handler = exact_call<Matrix, true, true, true>;
+XLA_FFI_DEFINE_HANDLER_SYMBOL(aligned_exact_shared_local_active, cubic_active_handler,
+    BINDING.Arg<Matrix>().Arg<ExactVec>().Arg<ExactVec>().Arg<Matrix>().Arg<ComplexRows>()
+        .Arg<Matrix>().Arg<Network>().Arg<Matrix>().Arg<ExactVec>().Arg<ExactVec>().Ret<ExactVec>());
+#endif
 #undef EXACT_LOCAL

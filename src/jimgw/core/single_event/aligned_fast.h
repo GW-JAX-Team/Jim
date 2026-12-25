@@ -3,7 +3,7 @@
 // Reimplemented from specifications for Jim/ripple:
 //   - fp64 support and prior, fp32 waveform, response and banded solve
 //   - 4-warp concurrent scalar stage (phase, amplitude, chart+prior, detector responses)
-//   - Out-of-cube move fast-forwarding and fused accept+propose (3 __syncthreads() per round)
+//   - Out-of-cube fast-forwarding and optional two-move lookahead
 //   - Compact 40-byte queued jumps (delta folded at draw time)
 //   - Single trig per detector edge, coalesced float4 loads, 64 B/bin window path for BNS,
 //     register-resident EPL=2 path for BBH (enabling 2 blocks/SM on Pascal P100)
@@ -41,6 +41,14 @@ struct FastConfigF32 {
   int use_window, shared_basis;
   FastDetectorF32 det[kFastMaxSites];
 };
+
+// The paired specialization indexes two edges per lane, with no window.
+// Bound both direct and staged calls before computing queue and round limits.
+inline bool fast_pair_supported(const FastConfigF32& cfg, int64_t steps) {
+  return cfg.sites == 2 && !cfg.tidal && !cfg.use_window && cfg.places == 64 &&
+         cfg.epl == 2 && cfg.n_edges > 32 && cfg.n_edges <= 64 &&
+         steps > 0 && steps <= 16777216;
+}
 
 struct FastPointF32 {
   float p[10];
@@ -148,6 +156,78 @@ FAST_INLINE FastResponseF32 fast_det_response(const FastDetectorF32& det, float 
   return {plus, cross, -travel};
 }
 
+// The full shift belongs to the physical chart. Compute it before rounding
+// the intrinsic parameters for the fast likelihood. As in the general walk,
+// defer only the time cut and fit the phase in increasing frequency order.
+// Only a complete warp may call the parallel specialization. All lanes
+// see the same point and take the same early support exit, if any.
+template<bool Parallel=false>
+LOCAL FastPointF32 fast_phase_point(const Walk& w,const float* u,bool& bad,
+                                     double* deltas=nullptr) {
+  double c[11], x[11];
+  fast_coordinates(w,u,c);
+  const double span=chart_intrinsic(c,w.config,x);
+  chart_response(c,w.config,w.sites,x,span,true,false);
+  if (x[10]==-INFINITY) return {};
+
+  const double *edges=w.box+27, *anchor=edges+w.fit, *weights=anchor+w.fit;
+  const double *rd=weights+w.fit, *damp=rd+ripple_native::qnm_size;
+  const double q=x[1];
+  // Unit distance, zero coalescence time and phase, sparse-grid spacing.
+  const double p[9]={x[0],q/((1+q)*(1+q)),x[2],x[3],1.,0.,0.,w.box[22],w.box[25]};
+  double coeff[64];
+  ripple_native::prepare(p,9,rd,damp,coeff,0);
+#ifdef JIM_FACTORED_FIT
+  const auto mass=ripple_native::mass_powers(coeff,false);
+  const double* powers=damp+ripple_native::qnm_size;
+#endif
+  // One expression for the serial loop and the warp's strided edge loop.
+  const auto phase_at=[&](int64_t i) {
+    double unused,value;
+#ifdef JIM_FACTORED_FIT
+    ripple_native::point<true,true>(coeff,false,edges[i],unused,value,
+                                   &mass,powers+i,int(w.fit));
+#else
+    ripple_native::point(coeff,false,edges[i],unused,value);
+#endif
+    return value;
+  };
+#ifdef __CUDACC__
+  if constexpr (Parallel) {
+    const int lane = threadIdx.x % 32;
+    for (int i=lane; i<w.fit; i+=32) {
+      deltas[i]=phase_at(i)-anchor[i];
+    }
+    __syncwarp();
+    if (lane != 0) return {};
+  }
+#endif
+  // Accumulation order affects clipping and the physical time prior.
+  double slope=0, previous=0;
+  for (int64_t i=0;i<w.fit;++i) {
+    double delta;
+    if constexpr (Parallel) {
+      delta=deltas[i];
+    } else {
+      delta=phase_at(i)-anchor[i];
+    }
+    if (i) slope+=weights[i-1]*((previous+delta)*.5);
+    previous=delta;
+  }
+  if (!density_finite(slope)) {
+    chart_response(c,w.config,w.sites,x,span,false,false);
+    if (x[10]!=-INFINITY) bad=true;
+    return {};
+  }
+  c[10]=fmax(-w.box[24],fmin(w.box[24],slope));
+  chart_response(c,w.config,w.sites,x,span,false,false);
+  FastPointF32 out{};
+  out.inside=density_finite(x[10]);
+  out.log_prior=float(x[10]);
+  for (int i=0;i<10;++i) out.p[i]=float(x[i]);
+  return out;
+}
+
 LOCAL FastPointF32 fast_chart_point(const Walk& w,const float* u) {
   double c[11], x[11];
   fast_coordinates(w,u,c);
@@ -161,6 +241,31 @@ LOCAL FastPointF32 fast_chart_point(const Walk& w,const float* u) {
 }
 
 #ifdef __CUDACC__
+
+// The single-pass fit reads one weight per likelihood edge. Edge 0 is off,
+// 1 runs the fit and 2 also records every scored trial.
+struct EdgeTrial {
+  double shift, time;
+  float proposal[10], score;
+  int move, support, evaluated;
+};
+static_assert(sizeof(EdgeTrial) == 72);
+struct EdgeWalk : Walk {
+  const float* weights;       // one per place, zero on padding
+  const double* parent_time;  // physical times of the sorted population
+  double* times;              // physical time of each returned point
+  EdgeTrial* trial;           // (round, walker), only read in mode 2
+  float clip;
+};
+template <int Edge> struct WalkPacket { using type = EdgeWalk; };
+template <> struct WalkPacket<0> { using type = Walk; };
+
+// Shared state of the fit, placed after the ordinary group and its scratch.
+template <int Slots>
+struct EdgeGroup {
+  double c[Slots][11], x[Slots][11], span[Slots];
+  double time[Slots], saved[Slots];
+};
 
 // -----------------------------------------------------------------------------
 // Register-resident banded Cholesky solve in float32 (10 B-spline nodes, band 4).
@@ -320,17 +425,7 @@ __device__ __forceinline__ void fast_prepare_jump(const Walk& w, FastJump& jump,
   }
 }
 
-__device__ __forceinline__ bool fast_apply_jump(const FastJump& jump, const float* from,
-                                                float* trial) {
-  bool inside = true;
-#pragma unroll
-  for (int j = 0; j < 10; ++j) {
-    const float v = from[j] + jump.delta[j];
-    trial[j] = v;
-    inside = inside && (v > 0.0f) && (v < 1.0f);
-  }
-  return inside;
-}
+#include "aligned_lookahead.h"
 
 __device__ __forceinline__ float fast_warp_sum(float x) {
 #pragma unroll
@@ -352,23 +447,25 @@ __device__ __forceinline__ float fast_block_sum(float x) {
 // Fast staged group state in shared memory.
 // -----------------------------------------------------------------------------
 
-template <int W, int Sites>
+template <int W, int Sites, int C = 1>
 struct FastGroup {
   static_assert(W == 3 || W == 5);
-  static constexpr int kThreads = 32 * (W + 1);
+  static_assert(C == 1 || (C == 3 && W == 5 && Sites == 2));
+  static constexpr int kSlots = W * C;
+  static constexpr int kThreads = 32 * (kSlots + 1);
   static int blocks(int rows) { return (rows + W - 1) / W; }
 
-  ripple_fast::PhaseWaveF32 phase[W];
-  ripple_fast::AmpWaveF32 amp[W];
-  ripple_fast::MassPowersF32 mp[W];
-  FastPointF32 pt[W];
-  FastResponseF32 resp[W][Sites];
-  float4 sums[W];
-  float4 factor[W][Sites];
-  float4 local[W][Sites][kFastNodes][2];
+  ripple_fast::PhaseWaveF32 phase[kSlots];
+  ripple_fast::AmpWaveF32 amp[kSlots];
+  ripple_fast::MassPowersF32 mp[kSlots];
+  FastPointF32 pt[kSlots];
+  FastResponseF32 resp[kSlots][Sites];
+  float4 sums[kSlots];
+  float4 factor[kSlots][Sites];
+  float4 local[kSlots][Sites][kFastNodes][2];
   float x[W][10], lx[W];
-  float cand[W][10];
-  int has[W], move_of[W], done[W], ready[W], finished[W], accepted[W];
+  float cand[kSlots][10];
+  int has[kSlots], move_of[kSlots], done[W], ready[W], finished[W], accepted[W];
   bool bad[W];
   FastJump queue[W][kFastQueue];
 };
@@ -517,8 +614,8 @@ __device__ __forceinline__ void fast_propose(FastGroup<W, Sites>& g, int n_steps
   g.finished[w] = (!live || s >= n_steps) ? 1 : 0;
 }
 
-template <int W, int Sites>
-__device__ __forceinline__ void fast_draw_moves(FastGroup<W, Sites>& g, const Walk& walk, int& made,
+template <int W, int Sites, int C>
+__device__ __forceinline__ void fast_draw_moves(FastGroup<W, Sites, C>& g, const Walk& walk, int& made,
                                                 int done, bool on, int w, int k, int64_t row) {
   constexpr int per = 32 / W;
   const int limit = min(int(walk.steps), done + kFastQueue);
@@ -527,8 +624,8 @@ __device__ __forceinline__ void fast_draw_moves(FastGroup<W, Sites>& g, const Wa
   if (n > 0) made += n;
 }
 
-template <int W, int Sites>
-__device__ __forceinline__ bool fast_any_walking(const FastGroup<W, Sites>& g) {
+template <int W, int Sites, int C>
+__device__ __forceinline__ bool fast_any_walking(const FastGroup<W, Sites, C>& g) {
   int any = 0;
 #pragma unroll
   for (int w = 0; w < W; ++w) any |= !g.finished[w];
@@ -551,27 +648,39 @@ __host__ __device__ inline size_t fast_slot_scratch_bytes(int places, bool windo
   return size_t(places) * sizeof(float2) + size_t(at_once * places) * sizeof(float4);
 }
 
-template <int W, int Sites>
+template <int W, int Sites, int C = 1>
 __host__ __device__ inline size_t fast_group_bytes(int places, bool windowed, bool shared) {
-  const size_t head = ((sizeof(FastGroup<W, Sites>) + 15) / 16) * 16;
-  return head + size_t(W) * fast_slot_scratch_bytes<W, Sites>(places, windowed, shared);
+  const size_t head = ((sizeof(FastGroup<W, Sites, C>) + 15) / 16) * 16;
+  return head + size_t(W * C) * fast_slot_scratch_bytes<W, Sites>(places, windowed, shared);
 }
 
 // -----------------------------------------------------------------------------
 // Main fast staged CUDA walk kernel.
 // -----------------------------------------------------------------------------
 
-template <int W, bool WINDOW_FORM, int EPL, int Sites>
-__global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
-    fast_constrained_walk(Walk walk, FastConfigF32 cfg) {
+inline bool parallel_phase_supported(const FastConfigF32& cfg, int64_t fit) {
+  return cfg.sites == 2 && !cfg.tidal && !cfg.use_window &&
+         cfg.places == 64 && cfg.epl == 2 && cfg.n_edges > 32 && cfg.n_edges <= 64 &&
+         fit >= 3 && fit <= 64;
+}
+
+template <int W, bool WINDOW_FORM, int EPL, int Sites, int C, bool Full, bool Parallel=false, int Edge=0>
+__global__ void __launch_bounds__(FastGroup<W, Sites, C>::kThreads)
+    fast_constrained_walk(typename WalkPacket<Edge>::type walk, FastConfigF32 cfg) {
+  static_assert(Edge == 0 || (Edge <= 2 && Full && !Parallel && W == 5 && Sites == 2 && C == 1 &&
+                              EPL == 2 && !WINDOW_FORM));
   extern __shared__ float4 shared_mem[];
-  FastGroup<W, Sites>& g = *reinterpret_cast<FastGroup<W, Sites>*>(shared_mem);
-  const size_t head_vec4 = (sizeof(FastGroup<W, Sites>) + 15) / 16;
+  FastGroup<W, Sites, C>& g = *reinterpret_cast<FastGroup<W, Sites, C>*>(shared_mem);
+  const size_t head_vec4 = (sizeof(FastGroup<W, Sites, C>) + 15) / 16;
   float* scratch_base = reinterpret_cast<float*>(shared_mem + head_vec4);
 
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int64_t first_row = int64_t(blockIdx.x) * W;
-  const bool service = (warp == W) && (lane < W * (32 / W));
+  constexpr int slots = W * C;
+  static_assert(!Parallel || (Full && W == 5 && Sites == 2 && (C == 1 || C == 3) &&
+                              EPL == 2 && !WINDOW_FORM));
+  static_assert(C == 1 || (EPL == 2 && !WINDOW_FORM));
+  const bool service = (warp == slots) && (lane < W * (32 / W));
   const int sw = lane % W, sk = lane / W;
   const int64_t srow = first_row + sw;
   const bool slive = srow < walk.rows;
@@ -594,6 +703,11 @@ __global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
   const int site_stride = fast_site_records(cfg.places, WINDOW_FORM);
   const int at_once = (Sites == 2 && !WINDOW_FORM && cfg.shared_basis) ? 2 : 1;
   const size_t slot_floats = fast_slot_scratch_bytes<W, Sites>(cfg.places, WINDOW_FORM, cfg.shared_basis) / 4;
+  EdgeGroup<slots>* fitted = nullptr;
+  if constexpr (Edge != 0)
+    fitted = reinterpret_cast<EdgeGroup<slots>*>(
+        reinterpret_cast<char*>(shared_mem) +
+        fast_group_bytes<W, Sites, C>(cfg.places, WINDOW_FORM, cfg.shared_basis));
   const float lstar = walk.pool ? walk.pool[11 * walk.rows - 1] : *walk.cut;
 
   int made = 0;
@@ -603,6 +717,9 @@ __global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
 #pragma unroll
       for (int i = 0; i < 10; ++i) g.x[lw][i] = p[i];
       g.lx[lw] = walk.pool ? p[10] : walk.levels[lrow];
+      // Without a population there is no parent, and an unaccepted row returns no score.
+      if constexpr (Edge != 0)
+        fitted->saved[lw] = walk.pool ? walk.parent_time[(p - walk.pool) / 11] : 0.0;
     }
     g.done[lw] = 0;
     g.ready[lw] = 0;
@@ -618,7 +735,10 @@ __global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
     if (sk == 0) g.ready[sw] = made;
   }
   __syncthreads();
-  if (walker_leader) fast_propose(g, int(walk.steps), llive, lw);
+  if (walker_leader) {
+    if constexpr (C == 3) fast_pair_propose(g, int(walk.steps), llive, lw);
+    else fast_propose(g, int(walk.steps), llive, lw);
+  }
   __syncthreads();
 
   const int max_rounds = 4 * int(walk.steps) + 64;
@@ -631,9 +751,9 @@ __global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
     }
 
     // -------------------------------------------------------------------------
-    // Stage 1 (4 concurrent warps): Phase, Amplitude, Chart+Prior, Responses.
+    // Stage 1 prepares the waveform, chart, prior and detector responses.
     // -------------------------------------------------------------------------
-    if (warp < 4 && lane < W && g.has[lane]) {
+    if (warp < 4 && lane < slots && g.has[lane]) {
       const float* u = g.cand[lane];
       if (warp == 0) {
         float p[10];
@@ -646,6 +766,37 @@ __global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
         fast_chart_intrinsic(walk, u, p);
         ripple_fast::setup_amp_f32(p[0], p[1], p[2], p[3], p[8], p[9], cfg.tidal != 0, cfg.df,
                                    qnm_rd, qnm_damp, ripple_native::qnm_size, g.amp[lane]);
+      } else if constexpr (Full) {
+        // The fit changes both the support test and the sidereal angle.
+        // One warp handles the serial path. The parallel path runs below.
+        if constexpr (Edge != 0) {
+          // Test everything except the time cut, which needs the shift.
+          if (warp == 2) {
+            double c[11], x[11];
+            fast_coordinates(walk, u, c);
+            const double span = chart_intrinsic(c, walk.config, x);
+            chart_response(c, walk.config, walk.sites, x, span, true, false);
+            g.pt[lane].inside = density_finite(x[10]);
+            for (int i = 0; i < 11; ++i) {
+              fitted->c[lane][i] = c[i];
+              fitted->x[lane][i] = x[i];
+            }
+            fitted->span[lane] = span;
+          }
+        } else if (!Parallel && warp == 2) {
+          // Failures belong to candidate slots, not walkers. Only a
+          // consumed branch may mark its walker invalid.
+          bool failed = false;
+          auto pt = fast_phase_point(walk, u, failed);
+          if (failed) pt.inside = -1;
+          g.pt[lane] = pt;
+          if (pt.inside > 0) {
+            const float gmst_t = cfg.gmst + cfg.omega_earth * pt.p[7];
+#pragma unroll
+            for (int d = 0; d < Sites; ++d)
+              g.resp[lane][d] = fast_det_response(cfg.det[d], pt.p[8], pt.p[9], pt.p[6], gmst_t);
+          }
+        }
       } else if (warp == 2) {
         g.pt[lane] = fast_chart_point(walk, u);
       } else {
@@ -661,16 +812,35 @@ __global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
           g.resp[lane][d] = fast_det_response(cfg.det[d], ra, dec, psi, gmst_t);
       }
     }
+    if constexpr (Parallel) {
+      // The service warp owns no candidate. The group barrier before
+      // stage 2 also protects the writes to the chart and responses.
+      __shared__ double deltas[slots][64];
+      if (warp < slots && g.has[warp]) {
+        bool failed = false;
+        auto pt = fast_phase_point<true>(walk, g.cand[warp], failed, deltas[warp]);
+        if (lane == 0) {
+          if (failed) pt.inside = -1;
+          g.pt[warp] = pt;
+          if (pt.inside > 0) {
+            const float gmst_t = cfg.gmst + cfg.omega_earth * pt.p[7];
+#pragma unroll
+            for (int d = 0; d < Sites; ++d)
+              g.resp[warp][d] = fast_det_response(cfg.det[d], pt.p[8], pt.p[9], pt.p[6], gmst_t);
+          }
+        }
+      }
+    }
     __syncthreads();
 
     // -------------------------------------------------------------------------
-    // Stage 2: Edge evaluation & bin contraction (W warps) + Queue refill (warp W).
+    // Stage 2: One warp per candidate plus one service warp for the queue.
     // -------------------------------------------------------------------------
-    if (warp < W) {
+    if (warp < slots) {
       const int slot = warp;
       if (g.has[slot]) {
         const FastPointF32& x = g.pt[slot];
-        if (!x.inside) {
+        if (x.inside <= 0) {
           if (lane == 0) g.sums[slot] = make_float4(0, 0, 0, 0);
         } else {
           const ripple_fast::PhaseWaveF32 pw = g.phase[slot];
@@ -695,6 +865,46 @@ __global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
             else values[place] = val;
           }
 
+          if constexpr (Edge != 0) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < EPL; ++j) sum = fmaf(walk.weights[32 * j + lane], kept[j].y, sum);
+            sum = fast_warp_sum(sum);
+            if (lane == 0) {
+              // One lane completes the chart at the time the scorer will use.
+              FastPointF32 pt{};
+              if (!fast_finite(sum)) {
+                pt.inside = -1;
+              } else {
+                const float shift = fmaxf(-walk.clip, fminf(walk.clip, sum / kFastTwoPi));
+                double* c1 = fitted->c[slot];
+                double* x1 = fitted->x[slot];
+                c1[10] = shift;
+                chart_response(c1, walk.config, walk.sites, x1, fitted->span[slot], false, false);
+                fitted->time[slot] = x1[7];
+                pt.inside = density_finite(x1[10]);
+                pt.log_prior = float(x1[10]);
+                for (int i = 0; i < 10; ++i) pt.p[i] = float(x1[i]);
+                if (pt.inside > 0) {
+                  const float gmst_t = cfg.gmst + cfg.omega_earth * pt.p[7];
+#pragma unroll
+                  for (int d = 0; d < Sites; ++d)
+                    g.resp[slot][d] = fast_det_response(cfg.det[d], pt.p[8], pt.p[9], pt.p[6], gmst_t);
+                }
+                if constexpr (Edge == 2) {
+                  auto& row = walk.trial[round * walk.rows + first_row + slot];
+                  row.shift = shift;
+                  row.time = x1[7];
+                  row.evaluated = 1;
+                }
+              }
+              g.pt[slot] = pt;
+            }
+            __syncwarp();
+          }
+          // Without the fit this repeats the test above.
+          const bool supported = Edge == 0 || g.pt[slot].inside > 0;
+          if (supported) {
           const float inv_d = 1.0f / x.p[4];
           const float ci = cosf(x.p[5]), plus_f = 0.5f * (1.0f + ci * ci);
           float z_re = 0.0f, z_im = 0.0f, h_tot = 0.0f;
@@ -778,6 +988,9 @@ __global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
           z_im = fast_warp_sum(z_im);
           h_tot = fast_warp_sum(h_tot);
           if (lane == 0) g.sums[slot] = make_float4(z_re, z_im, h_tot, 1.0f);
+          } else if (lane == 0) {
+            g.sums[slot] = make_float4(0, 0, 0, 0);
+          }
         }
       }
     } else if (service) {
@@ -789,11 +1002,12 @@ __global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
     __syncthreads();
 
     // -------------------------------------------------------------------------
-    // Stage 3 (warp 0): Banded calibration solve + fused accept & propose.
+    // Stage 3: Each width-lane group solves one candidate. Fifteen slots
+    // span two warps. Ballots and reductions are local to the current warp.
     // -------------------------------------------------------------------------
-    if (warp == 0) {
-      const int slot = lw, blk = lane % width;
-      const bool mine = (slot < W) && (g.has[slot] != 0);
+    if (warp < (slots * width + 31) / 32) {
+      const int slot = warp * (32 / width) + lw, blk = lane % width;
+      const bool mine = (slot < slots) && (g.has[slot] != 0);
       const float4 z = mine ? g.sums[slot] : make_float4(0, 0, 0, 0);
       const bool active = mine && blk < blocks && (z.w != 0.0f);
       const float az = active ? sqrtf(z.x * z.x + z.y * z.y) : 1.0f;
@@ -810,7 +1024,7 @@ __global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
       }
       const unsigned pos_mask = __ballot_sync(0xffffffffu, active && bs.positive);
       constexpr unsigned required = (1u << blocks) - 1;
-      const bool all_pos = ((pos_mask >> (width * slot)) & required) == required;
+      const bool all_pos = ((pos_mask >> (width * lw)) & required) == required;
       const float uvv = fast_block_sum<width>(bs.uvv);
       const float uvw = fast_block_sum<width>(bs.uvw);
       const float uwv = fast_block_sum<width>(bs.uwv);
@@ -837,9 +1051,15 @@ __global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
       for (int delta = 1; delta < width; delta *= 2)
         worst = fmaxf(worst, __shfl_xor_sync(0xffffffffu, worst, delta, width));
 
-      if (walker_leader) {
+      // Finish all reads of sums before the leader repurposes its first word.
+      if constexpr (C == 3) __syncwarp();
+      if (blk == 0 && slot < slots) {
         if (mine) {
           float score = -INFINITY;
+          if constexpr (Full) {
+            // fast_pair_commit reads just the selected successor's score.
+            if (g.pt[slot].inside < 0) score = NAN;
+          }
           if (active) {
             const float log_l0 = fast_log_i0(az) - 0.5f * z.z;
             float log_l = log_l0;
@@ -851,17 +1071,37 @@ __global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
             }
             score = log_l + g.pt[slot].log_prior + cfg.box_log_vol;
           }
-          const bool fatal = !fast_finite(score) && !(score < 0.0f);
-          g.bad[slot] |= fatal;
-          if (fast_finite(score) && score > lstar) {
+          if constexpr (C == 3) {
+            g.sums[slot].x = score;
+          } else {
+            if constexpr (Edge == 2) {
+              auto& row = walk.trial[round * walk.rows + first_row + slot];
+              row.score = score;
+              row.move = 1 + g.move_of[slot];
+              row.support = g.pt[slot].inside;
+              for (int i = 0; i < 10; ++i) row.proposal[i] = g.cand[slot][i];
+            }
+            const bool fatal = !fast_finite(score) && !(score < 0.0f);
+            g.bad[slot] |= fatal;
+            if (fast_finite(score) && score > lstar) {
 #pragma unroll
-            for (int i = 0; i < 10; ++i) g.x[slot][i] = g.cand[slot][i];
-            g.lx[slot] = score;
-            ++g.accepted[slot];
+              for (int i = 0; i < 10; ++i) g.x[slot][i] = g.cand[slot][i];
+              g.lx[slot] = score;
+              if constexpr (Edge != 0) fitted->saved[slot] = fitted->time[slot];
+              ++g.accepted[slot];
+            }
+            g.done[slot] = g.move_of[slot] + 1;
           }
-          g.done[slot] = g.move_of[slot] + 1;
         }
-        fast_propose(g, int(walk.steps), llive, lw);
+        if constexpr (C == 1) fast_propose(g, int(walk.steps), llive, lw);
+      }
+    }
+    if constexpr (C == 3) {
+      // A walker can have candidates on opposite sides of a warp boundary.
+      __syncthreads();
+      if (walker_leader) {
+        fast_pair_accept(g, lstar, lw);
+        fast_pair_propose(g, int(walk.steps), llive, lw);
       }
     }
     __syncthreads();
@@ -871,8 +1111,9 @@ __global__ void __launch_bounds__(FastGroup<W, Sites>::kThreads)
 #pragma unroll
     for (int i = 0; i < 10; ++i) walk.points[10 * lrow + i] = g.x[lw][i];
     walk.scores[lrow] = g.lx[lw];
+    if constexpr (Edge != 0) walk.times[lrow] = fitted->saved[lw];
     walk.accepted[lrow] = g.accepted[lw];
-    walk.bad[lrow] = g.bad[lw];
+    walk.bad[lrow] = g.bad[lw] || (C == 3 && !g.finished[lw]);
   }
 }
 
@@ -883,19 +1124,45 @@ struct FastLaunch {
   unsigned bytes;
 
   cudaError_t configure() const {
+    // Opt in before either the direct launch or graph construction. CUDA
+    // rejects allocations exceeding the device and kernel shared budget.
     return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes));
   }
 };
 
-template <int W, bool Window, int EPL, int Sites>
+template <int W, bool Window, int EPL, int Sites, int C = 1, bool Full = false>
 inline FastLaunch fast_plan(const FastConfigF32& cfg, int rows) {
-  using Group = FastGroup<W, Sites>;
-  return {reinterpret_cast<void*>(fast_constrained_walk<W, Window, EPL, Sites>),
+  using Group = FastGroup<W, Sites, C>;
+#ifdef JIM_TRACE_FAST_PLAN
+  std::printf("walk-plan %d %d %d %d %d %d %d\n", int(Full), C, Sites, W, rows, cfg.n_edges, Group::kThreads);
+  std::fflush(stdout);
+#endif
+  return {reinterpret_cast<void*>(fast_constrained_walk<W, Window, EPL, Sites, C, Full>),
           Group::blocks(rows), Group::kThreads,
-          unsigned(fast_group_bytes<W, Sites>(cfg.places, Window, cfg.shared_basis))};
+          unsigned(fast_group_bytes<W, Sites, C>(cfg.places, Window, cfg.shared_basis))};
 }
 
-inline FastLaunch fast_launch(const FastConfigF32& cfg, int rows) {
+// The fit is private to the calibrated two-site black hole grid without a window.
+template <int Edge>
+inline bool edge_plan(const FastConfigF32& cfg, int rows, bool paired, FastLaunch& plan) {
+  if (paired || cfg.sites != 2 || cfg.tidal || cfg.use_window || cfg.epl != 2 ||
+      cfg.places != 64 || cfg.n_edges <= 32 || cfg.n_edges > 64)
+    return false;
+  plan = fast_plan<5, false, 2, 2, 1, true>(cfg, rows);
+  plan.fn = reinterpret_cast<void*>(fast_constrained_walk<5, false, 2, 2, 1, true, false, Edge>);
+  plan.bytes += unsigned(sizeof(EdgeGroup<5>));
+  return true;
+}
+
+inline FastLaunch fast_launch(const FastConfigF32& cfg, int rows, bool paired, bool full) {
+  if (full) {
+    // Host validation has excluded tides and networks other than two detectors.
+    if (paired) return fast_plan<5, false, 2, 2, 3, true>(cfg, rows);
+    if (cfg.use_window) return fast_plan<3, true, 0, 2, 1, true>(cfg, rows);
+    if (cfg.epl == 2) return fast_plan<5, false, 2, 2, 1, true>(cfg, rows);
+    return fast_plan<5, false, 0, 2, 1, true>(cfg, rows);
+  }
+  if (paired) return fast_plan<5, false, 2, 2, 3>(cfg, rows);
   if (cfg.sites == 3) {
     // Three walker warps plus a service warp. Each walker processes all
     // detectors, reusing its spline scratch after each detector.
@@ -935,9 +1202,7 @@ inline FastConfigF32 build_fast_config(const double* config, const double* box, 
   cfg.f_max = grid_meta[0];
   cfg.t_fid[0] = grid_meta[1];
   cfg.t_fid[1] = grid_meta[2];
-#ifdef __CUDACC__
   if (sites == 3) cfg.t_fid[2] = grid_meta[6];
-#endif
   cfg.use_window = grid_meta[3] != 0.0f ? 1 : 0;
   cfg.shared_basis = grid_meta[4] != 0.0f ? 1 : 0;
   return cfg;

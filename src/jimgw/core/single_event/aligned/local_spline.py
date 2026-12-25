@@ -1,5 +1,7 @@
 """Host conversion of fixed native bin tables to a local cubic basis."""
 
+from itertools import pairwise
+
 import numpy as np
 
 
@@ -105,3 +107,65 @@ def convert(tables, sigmas):
         result.append((match, diag, cross))
         metadata.append(prior.reshape(20, size))
     return result, np.stack(metadata)
+
+
+def compact_exact(table):
+    """Pack four local coefficients per frequency and a nodal back-transform.
+
+    Work from the actual cardinal rows so detector-specific nodes, clamped
+    edges and the small extrapolation collar retain their original semantics.
+    The final twenty rows contain the 10 by 10 inverse collocation matrix.
+    """
+    rows = np.asarray(table, dtype=np.float64)
+    if (
+        rows.ndim != 2
+        or rows.shape[1] != 10
+        or len(rows) < 2
+        or not np.isfinite(rows).all()
+    ):
+        raise ValueError("Invalid dense calibration basis")
+    setup = _prior(10, 10, np.ones((2, 10)))
+    if setup is None:
+        raise ValueError("Unavailable cubic basis transform")
+    collocation = setup[0][1:, 1:]
+    inverse = np.linalg.inv(collocation)
+    local = rows @ collocation
+    tolerance = 64 * np.finfo(float).eps
+    # Choose the four-column window minimizing the largest omitted
+    # coefficient. Even a tiny active term near a knot can matter after
+    # the inverse transform, so do not threshold individual columns.
+    outside = np.zeros((len(rows), 7))
+    outside[:, 1:] = np.maximum.accumulate(np.abs(local[:, :6]), axis=1)
+    right = np.maximum.accumulate(np.abs(local[:, 4:][:, ::-1]), axis=1)
+    outside[:, :-1] = np.maximum(outside[:, :-1], right[:, ::-1])
+    first = np.argmin(outside, axis=1)
+    columns = first[:, None] + np.arange(4)
+    indices = np.arange(len(rows))[:, None], columns
+    weights = local[indices]
+    check = np.zeros_like(local)
+    check[indices] = weights
+    if (
+        not np.isfinite(local).all()
+        or not np.allclose(rows.sum(axis=1), 1.0, atol=tolerance, rtol=0)
+        or not np.allclose(check @ inverse, rows, atol=tolerance, rtol=0)
+    ):
+        raise ValueError("Calibration basis is not a local cubic")
+    return np.vstack((np.column_stack((first, weights)), inverse.reshape(20, 5)))
+
+
+def tiled_exact(table):
+    """Pack shared four-column rows, the nodal inverse and contiguous CUDA tiles.
+
+    Each directory row holds the start, length, first local column and a
+    reserved zero. Split at every change of window, including reversals at
+    knots. No padded frequency is evaluated.
+    """
+    packed = compact_exact(table)
+    start = packed[:-20, 0]
+    edges = np.r_[0, np.flatnonzero(start[1:] != start[:-1]) + 1, len(start)]
+    tiles = [
+        (offset, min(128, end - offset), start[offset], 0)
+        for begin, end in pairwise(edges)
+        for offset in range(begin, end, 128)
+    ]
+    return np.vstack((packed[:-20, 1:], packed[-20:].reshape(25, 4), tiles))

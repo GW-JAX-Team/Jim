@@ -146,14 +146,20 @@ class ChirpShift:
 
 def phase_slope(grid, weights, mc0):
     """Regress the leading negative inspiral phase difference on frequency about a reference mass."""
+    return ChirpShift(_slope_factor(grid, weights), mc0)
+
+
+def _slope_factor(grid, weights):
+    """The regression coefficient is independent of the reference mass."""
     from ripplegw.constants import MTSUN
 
-    w = weights / jnp.sum(weights)
-    centered = grid - jnp.sum(w * grid)
-    shape = -3 / 128 * (jnp.pi * MTSUN * grid) ** (-5 / 3)
-    factor = jnp.sum(w * centered * shape) / (2 * jnp.pi * jnp.sum(w * centered**2))
-
-    return ChirpShift(factor, mc0)
+    # A GPU sum may round differently in another process. Fix its order on the host.
+    grid, weights = np.asarray(grid), np.asarray(weights)
+    w = weights / np.sum(weights)
+    centered = grid - np.sum(w * grid)
+    shape = -3 / 128 * (np.pi * MTSUN * grid) ** (-5 / 3)
+    factor = np.sum(w * centered * shape) / (2 * np.pi * np.sum(w * centered**2))
+    return jnp.asarray(factor)
 
 
 def response_data(model):
@@ -197,21 +203,27 @@ class _Response:
 
 def aligned(model, *, reference_mass):
     """Use the fixed trigger angle for the proposal response, leaving physical rotation to the model."""
+    mass = _reference_mass(reference_mass)
+    response, weights = _network_terms(model)
+    return Chart(model, response, phase_slope(model.band.grid, weights, mass))
+
+
+def _reference_mass(reference_mass):
     mass = np.asarray(reference_mass)
     if mass.ndim or mass.dtype.kind not in "iuf" or not np.isfinite(mass) or mass <= 0:
         raise ValueError("Expected a positive finite reference chirp mass")
-    detectors, gmst, weights, sensitivity = response_data(model)
-    band = model.band
+    return float(mass)
 
+
+def _network_terms(model):
+    detectors, gmst, weights, sensitivity = response_data(model)
     response = _Response(
         tuple(d.tensor for d in detectors),
         gmst,
         weights,
         tuple(tuple(d.polarization_mode) for d in detectors),
     )
-    return Chart(
-        model, response, phase_slope(band.grid, sensitivity.sum(axis=0), float(mass))
-    )
+    return response, sensitivity.sum(axis=0)
 
 
 def sampling_chart(model, reference_mass):
@@ -221,18 +233,38 @@ def sampling_chart(model, reference_mass):
     never the physical waveform or the prior. Time is geocentric.
     """
     base = aligned(model, reference_mass=reference_mass)
+    bounds, floor = _sampling_box(model)
+    return Chart(model, base.response, base.shift, floor), bounds
+
+
+def _prepare_sampling_chart(model):
+    """Reuse only this model's fixed terms. Bind the real mass at each stage."""
+    bounds, floor = _sampling_box(model)
+    response, weights = _network_terms(model)
+    factor = _slope_factor(model.band.grid, weights)
+    jax.block_until_ready((response, factor))
+
+    def bind(reference_mass):
+        shift = ChirpShift(factor, _reference_mass(reference_mass))
+        return Chart(model, response, shift, floor), bounds.copy()
+
+    return bind
+
+
+def _sampling_box(model):
     bounds = model.bounds.copy()
     cap = 2000.0 if model.settings["lambda_max"] is None else 4000.0
     if np.count_nonzero(np.asarray(model.band.weights).sum(axis=0) > 0) < 2:
         raise ValueError("Need two distinct weighted frequencies for the time shift")
-    chart = Chart(model, base.response, base.shift, bounds[4, 1] / cap)
+    floor = bounds[4, 1] / cap
     bounds[1] = np.log(bounds[1])
     bounds[3] = (0.0, 1.0)
     bounds[4] = (0.0, cap)
     bounds[7] += np.array([-SHIFT_MAX, SHIFT_MAX])
-    return chart, bounds
+    return bounds, floor
 
 
+@jax.tree_util.register_dataclass
 @dataclass(frozen=True, eq=False)
 class PhaseFit:
     edges: Array
@@ -245,6 +277,7 @@ class PhaseFit:
         return jnp.clip(slope, -SHIFT_MAX, SHIFT_MAX)
 
 
+@jax.tree_util.register_dataclass
 @dataclass(frozen=True, eq=False)
 class FullShift:
     fit: PhaseFit
@@ -274,14 +307,36 @@ def _phase_fit(edges, power, reference):
     return PhaseFit(jnp.asarray(edges), coeff, jnp.asarray(reference))
 
 
-def linear_free_shift(model, intrinsic):
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True, eq=False)
+class SparsePhase:
+    """Expose the grid and phase convention to the native walk and JAX inverse."""
+
+    edges: Array
+    f_ref: float
+    tidal: bool = field(metadata={"static": True})
+
+    def parameters(self, p):
+        q = p["q"]
+        params = [p["M_c"], q / (1 + q) ** 2, p["chi_1"], p["chi_2"]]
+        if self.tidal:
+            params.extend([p["lambda_1"], p["lambda_2"]])
+        return jnp.asarray([*params, 1.0, 0.0, 0.0], dtype=jnp.float64)
+
+    def __call__(self, p):
+        from ripplegw.waveforms.cbc.aligned import aligned_phase
+
+        return aligned_phase(self.edges, self.parameters(p), self.f_ref)
+
+
+def linear_free_shift(model, intrinsic, *, fit_setup=None):
     """Build an optional full phase shear for Chart.shift on a conditioned band.
 
     Fit unwrapped ripple phases using network fiducial power. The reference
     omits tides to keep high frequency bins populated. Candidates retain
     their sampled tides. The time translation has unit Jacobian.
     """
-    from ripplegw.waveforms.cbc.aligned import aligned_parts, aligned_phase
+    from ripplegw.waveforms.cbc.aligned import aligned_parts
 
     from .binning import phase_edges
 
@@ -293,23 +348,22 @@ def linear_free_shift(model, intrinsic):
     idx = phase_edges(grid, tidal=tidal, keep_second=False)
     edges = jnp.asarray(grid[idx])
 
-    def parameters(p):
-        q = p["q"]
-        params = [p["M_c"], q / (1 + q) ** 2, p["chi_1"], p["chi_2"]]
-        if tidal:
-            params.extend([p["lambda_1"], p["lambda_2"]])
-        theta = jnp.asarray([*params, 1.0, 0.0, 0.0], dtype=jnp.float64)
-        return theta
-
     fid = dict(intrinsic, lambda_1=0.0, lambda_2=0.0)
     f_ref = model.settings["f_ref"]
-    amplitude, _ = aligned_parts(band.grid, parameters(fid), f_ref)
-    # Match the reference phase cutoff, which infers df from the sparse grid.
-    reference = aligned_phase(edges, parameters(fid), f_ref)
+    phase = SparsePhase(edges, f_ref, tidal)
+    if fit_setup is None:
+        amplitude, _ = aligned_parts(band.grid, phase.parameters(fid), f_ref)
+        # Match the cutoff inferred from the sparse grid.
+        reference = phase(fid)
+    else:
+        if tidal or fit_setup not in ("amplitude", "shared"):
+            raise ValueError("Unsupported BBH fit setup")
+        from ripplegw.waveforms.cbc.aligned import _fit_parts
+
+        amplitude, reference = _fit_parts(
+            band.grid, edges, phase.parameters(fid), f_ref, share=fit_setup == "shared"
+        )
     power = np.asarray(band.weights).sum(axis=0) * np.asarray(amplitude) ** 2
     fit = _phase_fit(grid[idx], np.add.reduceat(power, idx[:-1]), np.asarray(reference))
 
-    def shift(p):
-        return aligned_phase(edges, parameters(p), f_ref)
-
-    return FullShift(fit, shift)
+    return FullShift(fit, phase)

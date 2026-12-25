@@ -602,9 +602,13 @@ class GroundBased2G(Detector):
             Float: Time delay from Earth center in seconds.
         """
         # As XLALArrivalTimeDiff in LAL's TimeDelay.c.
-        delta_d = -self.vertex
         omega = self._source_direction(ra, dec, gmst)
-        return jnp.einsum("i...,i->...", omega, delta_d) / C_SI
+        return self._project_delay(omega, self.vertex, C_SI)
+
+    @staticmethod
+    def _project_delay(omega, vertex, speed):
+        """Project the geocenter-to-site vector onto the propagation direction."""
+        return jnp.einsum("i...,i->...", omega, -vertex) / speed
 
     @staticmethod
     def _source_direction(

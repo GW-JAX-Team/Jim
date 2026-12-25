@@ -35,12 +35,21 @@ class Correction:
 def correct(posterior: nested.Posterior, prior, exact, *, seed, draws=5000, batch=4):
     """Rescore selected rows in bounded batches, preserving the original evidence.
 
+    With batch="draws", pass all distinct rows in one array padded to
+    the requested number of draws. The exact scorer must accept a second
+    argument (the int32 active count) and return NaN in every unused slot.
+
     Both callbacks take batches in physical coordinates. The stored density
     includes the physical prior, which cancels in the likelihood ratio.
     Use the original event seed, independent of the last stage's subkey.
     """
+    counted = type(batch) is str and batch == "draws"
+    if counted:
+        batch = draws
     if type(draws) is not int or draws < 2 or type(batch) is not int or batch < 1:
         raise ValueError("Invalid draw or batch count")
+    if counted and draws > 65535:
+        raise ValueError("Active correction exceeds the CUDA row limit")
     w = np.asarray(posterior.weights, dtype=float)
     if (
         w.ndim != 1
@@ -71,7 +80,12 @@ def correct(posterior: nested.Posterior, prior, exact, *, seed, draws=5000, batc
     for start in range(0, index.size, batch):
         block = x[start : start + batch]
         padded = np.pad(block, ((0, batch - len(block)), (0, 0)), mode="edge")
-        score = np.asarray(exact(padded))
+        if counted:
+            score = np.asarray(exact(padded, np.int32(len(block))))
+            if score.shape != (batch,) or not np.isnan(score[len(block) :]).all():
+                raise ValueError("Invalid inactive dense likelihood rows")
+        else:
+            score = np.asarray(exact(padded))
         if score.shape != (batch,) or not np.isfinite(score[: len(block)]).all():
             raise ValueError("Invalid dense likelihood")
         dense[start : start + len(block)] = score[: len(block)]

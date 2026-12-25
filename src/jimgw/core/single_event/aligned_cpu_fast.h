@@ -7,7 +7,10 @@
 
 #include "aligned_fast.h"
 
+constexpr int kFastCpuBlocks = 2 * kFastMaxSites;
+
 struct FastCpuTables {
+  int blocks;
   int n_edges, n_bins;
   std::vector<float> f, log_f, f13, fm13, f34, fm76, inv_f, inv_amp, phi_fid, two_pi_f;
   struct Site {
@@ -16,16 +19,17 @@ struct FastCpuTables {
     std::vector<int> b_first;      // first active B-spline in bin b
     std::vector<float> b_w0, b_w1, b_w2, b_w3;
   };
-  Site site[2];
-  double prior_prec[4][10][4];
-  double prior_map[4][10][5];
-  double prior_logdet[4];
+  Site site[kFastMaxSites];
+  double prior_prec[kFastCpuBlocks][10][4];
+  double prior_map[kFastCpuBlocks][10][5];
+  double prior_logdet[kFastCpuBlocks];
 };
 
 inline FastCpuTables build_fast_cpu_tables(const FastConfigF32& cfg, const float* grid_ptr,
                                            const float* data_ptr, const float* sigma_ptr) {
   FastCpuTables t{};
   const int n = cfg.n_edges, nb = n - 1, epl = cfg.epl, places = cfg.places;
+  t.blocks = 2 * cfg.sites;
   t.n_edges = n;
   t.n_bins = nb;
   t.f.resize(n);
@@ -58,7 +62,7 @@ inline FastCpuTables build_fast_cpu_tables(const FastConfigF32& cfg, const float
 
   const bool windowed = cfg.use_window != 0;
   const int site_rec = windowed ? (4 * places + 32) : (12 * places + 10);
-  for (int d = 0; d < 2; ++d) {
+  for (int d = 0; d < cfg.sites; ++d) {
     auto& s = t.site[d];
     s.ab_x.resize(nb);
     s.ab_y.resize(nb);
@@ -127,7 +131,7 @@ inline FastCpuTables build_fast_cpu_tables(const FastConfigF32& cfg, const float
     }
   }
 
-  for (int blk = 0; blk < 4; ++blk) {
+  for (int blk = 0; blk < t.blocks; ++blk) {
     const float* pr = sigma_ptr + 100 * blk;
     t.prior_logdet[blk] = static_cast<double>(pr[9]);
     for (int k = 0; k < 10; ++k) {
@@ -150,9 +154,9 @@ inline double cpu_banded_marginal_f64(const FastCpuTables& tab, double z_re, dou
   const double u_im = az > 0.0 ? z_im / az : 0.0;
   const double r = az > 0.0 ? (ps.x * u_re + ps.y * u_im) : 0.0;
 
-  double xg[4][10], xv[4][10], xw[4][10];
+  double xg[kFastCpuBlocks][10], xv[kFastCpuBlocks][10], xw[kFastCpuBlocks][10];
   double uvv = 0, uvw = 0, uww = 0, uvg = 0, uwg = 0, gg = 0, logdet = 0;
-  for (int blk = 0; blk < 4; ++blk) {
+  for (int blk = 0; blk < tab.blocks; ++blk) {
     const int d = blk >> 1, part = blk & 1;
     const double f_re = fac[d][0], f_im = fac[d][1], f2 = fac[d][2];
     double g[10], v[10], w[10], L[10][4], inv[10];
@@ -220,7 +224,7 @@ inline double cpu_banded_marginal_f64(const FastCpuTables& tab, double z_re, dou
   const double y0 = (k11 * r0 - k01 * r1) / det;
   const double y1 = (k00 * r1 - k10 * r0) / det;
   double worst = 0.0;
-  for (int blk = 0; blk < 4; ++blk) {
+  for (int blk = 0; blk < tab.blocks; ++blk) {
     double sol[10];
     for (int j = 0; j < 10; ++j) sol[j] = xg[blk][j] + xv[blk][j] * y0 + xw[blk][j] * y1;
     for (int k = 0; k < 10; ++k) {
@@ -238,7 +242,10 @@ inline double cpu_banded_marginal_f64(const FastCpuTables& tab, double z_re, dou
   return std::isfinite(val) ? val : base;
 }
 
-inline void fast_cpu_walk_row(const Walk& walk, const FastConfigF32& cfg, const FastCpuTables& tab,
+// Keep two-site scratch at its original size. The handlers validate the
+// site count and edge limit before constructing these tables.
+template<int Sites>
+inline void fast_cpu_walk_row_impl(const Walk& walk, const FastConfigF32& cfg, const FastCpuTables& tab,
                               const float* qnm_rd, const float* qnm_damp, int64_t row) {
   float cur[10];
   float level;
@@ -254,9 +261,10 @@ inline void fast_cpu_walk_row(const Walk& walk, const FastConfigF32& cfg, const 
   const int n = tab.n_edges, nb = tab.n_bins;
   const bool tidal = cfg.tidal != 0;
 
-  alignas(32) float edge_amp[320], edge_dphi[320];
-  alignas(32) float ph_re[320], ph_im[320];
-  alignas(32) float b_re[320], b_im[320], b_h[320];
+  constexpr int capacity = fast_edge_limit(Sites);
+  alignas(32) float edge_amp[capacity], edge_dphi[capacity];
+  alignas(32) float ph_re[capacity], ph_im[capacity];
+  alignas(32) float b_re[capacity], b_im[capacity], b_h[capacity];
 
   int accepted = 0;
   bool bad = false;
@@ -301,7 +309,8 @@ inline void fast_cpu_walk_row(const Walk& walk, const FastConfigF32& cfg, const 
     for (int j = 0; j < 10; ++j) inside = inside && (trial[j] > 0.0f) && (trial[j] < 1.0f);
     if (!inside) continue;
 
-    const FastPointF32 pt = fast_chart_point(walk, trial);
+    const FastPointF32 pt = walk.fit ? fast_phase_point(walk,trial,bad)
+                                     : fast_chart_point(walk,trial);
     if (!pt.inside) continue;
 
     ripple_fast::PhaseWaveF32 pw;
@@ -342,11 +351,11 @@ inline void fast_cpu_walk_row(const Walk& walk, const FastConfigF32& cfg, const 
     const float ci = std::cos(pt.p[5]), plus_f = 0.5f * (1.0f + ci * ci);
 
     double z_re = 0.0, z_im = 0.0, h_tot = 0.0;
-    double local_re[2][10] = {}, local_im[2][10] = {}, local_h[2][10] = {};
-    double local_g[2][10][4] = {};
-    double fac[2][3];
+    double local_re[Sites][10] = {}, local_im[Sites][10] = {}, local_h[Sites][10] = {};
+    double local_g[Sites][10][4] = {};
+    double fac[Sites][3];
 
-    for (int d = 0; d < 2; ++d) {
+    for (int d = 0; d < Sites; ++d) {
       const FastResponseF32 resp = fast_det_response(cfg.det[d], ra, dec, pt.p[6], gmst_t);
       const float dt = (pt.p[7] + resp.delay) - cfg.t_fid[d];
       const float f_re = resp.f_plus * plus_f * inv_d;
@@ -432,6 +441,14 @@ inline void fast_cpu_walk_row(const Walk& walk, const FastConfigF32& cfg, const 
   walk.scores[row] = level;
   walk.accepted[row] = accepted;
   walk.bad[row] = bad;
+}
+
+inline void fast_cpu_walk_row(const Walk& walk, const FastConfigF32& cfg, const FastCpuTables& tab,
+                              const float* rd, const float* damp, int64_t row) {
+  if (cfg.sites == 3)
+    fast_cpu_walk_row_impl<3>(walk, cfg, tab, rd, damp, row);
+  else
+    fast_cpu_walk_row_impl<2>(walk, cfg, tab, rd, damp, row);
 }
 
 #endif  // !__CUDACC__

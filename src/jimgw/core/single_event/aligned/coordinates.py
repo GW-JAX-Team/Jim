@@ -151,10 +151,49 @@ _inverse_rows = jax.jit(jax.vmap(_inverse, in_axes=(None, None, 0)))
 
 
 def batch_inverse(chart, points):
-    """Reuse the inverse program across native chirp-shift stages."""
+    """Reuse the inverse program across native stages of the same shape."""
     if isinstance(chart, DetectorChart):
         return _inverse_rows(chart.base.mapping, chart.geometry.rotation, points)
     return _inverse_rows(chart.mapping, None, points)
+
+
+def fixed_batch_inverse(chart, points):
+    """Reuse the row program with the current chart on each CPU block."""
+    rows = np.asarray(points)
+    if (
+        rows.ndim != 2
+        or not len(rows)
+        or rows.shape[1] != 10
+        or rows.dtype != np.float64
+        or not jax.config.x64_enabled
+        or jax.default_backend() != "cpu"
+    ):
+        raise ValueError("Expected nonempty fp64 CPU rows with ten coordinates")
+    width = 8192
+    # Keep short and irregular shapes on the original path. Some CPU
+    # lowerings evaluate the last few lanes differently (even for
+    # identical inputs). Never keep those lanes at an interior seam.
+    if len(rows) < 32 or len(rows) % 8:
+        x, jac = batch_inverse(chart, rows)
+        return np.asarray(x), np.asarray(jac)
+    physical = np.empty(rows.shape, dtype=np.float64)
+    logdet = np.empty(len(rows), dtype=np.float64)
+    start = 0
+    stride = width - 512
+    while len(rows) - start > width:
+        x, jac = batch_inverse(chart, rows[start : start + width])
+        physical[start : start + stride] = np.asarray(x)[:stride]
+        logdet[start : start + stride] = np.asarray(jac)[:stride]
+        start += stride
+    # End the last call on the same row as the whole-array inverse.
+    tail = rows[-width:]
+    if len(tail) < width:
+        tail = np.pad(tail, ((width - len(tail), 0), (0, 0)), mode="edge")
+    x, jac = batch_inverse(chart, tail)
+    n = len(rows) - start
+    physical[start:] = np.asarray(x)[-n:]
+    logdet[start:] = np.asarray(jac)[-n:]
+    return physical, logdet
 
 
 def detector_chart(base, bounds):

@@ -25,11 +25,7 @@ inline int64_t walk_edges(WalkGrid grid) {
   const auto r = grid.dimensions()[0];
   return (r >= 98 && (r - 2) % 3 == 0 && grid.dimensions()[1] == 4) ? ((r - 2) / 3) : -1;
 }
-#ifdef __CUDACC__
 constexpr int kFastMaxSites = 3;
-#else
-constexpr int kFastMaxSites = 2;
-#endif
 constexpr int fast_edge_limit(int64_t sites) { return sites == 3 ? 1024 : 320; }
 inline bool valid_walk_data(WalkData data, int64_t places, int64_t nodes, bool banded) {
   const auto sites = data.dimensions()[0];
@@ -601,8 +597,80 @@ void constrained_walk(Walk w,int64_t row) {
 
 int64_t fit_size(int64_t length) {
   if (length==24) return 0;
+#ifdef JIM_FAST_WALKS
+  length-=1+2*ripple_native::qnm_size;
+#endif
+#ifdef JIM_FACTORED_FIT
+  // Count, two QNM tables, nine power rows and one checksum.
+  // ripple's strided point evaluator uses int offsets up to 8*n.
+  if (length<27+12*3 || (length-27)%12!=0) return -1;
+  const auto n=(length-27)/12;
+  return n<=INT32_MAX/9 ? n : -1;
+#else
   return length>=35 && (length-26)%3==0 ? (length-26)/3 : -1;
+#endif
 }
+
+#ifdef JIM_FAST_WALKS
+// Only pass host buffers here. CUDA metadata is copied on the caller's stream.
+bool valid_fast_shift(const double* cfg, const double* p, int64_t length, int64_t sites) {
+  const auto n=fit_size(length);
+  if (n<0) return false;
+  // A truncated full-fit packet must not become a zero-shift chirp walk.
+  if (n==0) return cfg[41]==0.05;
+  if (sites!=2) return false;
+  // After the usual phase-fit pack, one count and two fp64 QNM tables.
+  if (cfg[22]!=0 || cfg[39]!=0 || cfg[40]!=0 || cfg[41]!=0 ||
+      p[26+3*n]!=n || p[24]!=0.05 || p[25]!=p[28]-p[27] ||
+      p[26]!=0.2 || !(p[27]>0) || !(p[22]>0)) return false;
+  const double *edge=p+27, *weight=edge+2*n;
+  for (int64_t i=0;i<26+3*n;++i)
+    if (!std::isfinite(p[i])) return false;
+  bool positive=false,negative=false;
+  for (int64_t i=1;i<n;++i) {
+    if (!(edge[i]>edge[i-1])) return false;
+    positive|=weight[i-1]>0;
+    negative|=weight[i-1]<0;
+  }
+  // Check once per dispatch, outside the constrained-move loop.
+  const auto end=27+3*n+2*ripple_native::qnm_size;
+  for (int64_t i=27+3*n;i<end;++i)
+    if (!(p[i]>0) || !std::isfinite(p[i])) return false;
+#ifdef JIM_FACTORED_FIT
+  const double* powers=p+end;
+  // Compare with Python's zlib.adler32 on the same contiguous fp64 bytes.
+  // Limit each subtotal to the standard 5552 byte block before reduction.
+  const auto* bytes=reinterpret_cast<const unsigned char*>(powers);
+  const int64_t size=9*n*sizeof(double);
+  uint32_t lo=1, hi=0;
+  for (int64_t start=0;start<size;start+=5552) {
+    const auto stop=std::min(start+5552,size);
+    for (auto k=start;k<stop;++k) {
+      lo+=bytes[k];
+      hi+=lo;
+    }
+    lo%=65521;
+    hi%=65521;
+  }
+  if (p[length-1]!=double((hi<<16)|lo)) return false;
+  for (int64_t i=0;i<n;++i) {
+    if (powers[i]!=edge[i]) return false;
+    for (int row=1;row<9;++row) {
+      const double v=powers[row*n+i];
+      if (!std::isfinite(v) || (row!=3 && !(v>0))) return false;
+    }
+  }
+#endif
+  return positive && negative;
+}
+
+#ifndef __CUDACC__
+bool valid_fast_cpu_shift(Vector config,Vector box,int64_t sites) {
+  return config.dimensions()[0]==44+13*sites &&
+         valid_fast_shift(config.typed_data(),box.typed_data(),box.dimensions()[0],sites);
+}
+#endif
+#endif
 
 #ifdef JIM_FAST_WALKS
 inline FastConfigF32 load_fast_config(
@@ -622,12 +690,20 @@ inline FastConfigF32 load_fast_config(
   auto copy=[&](void* to,const void* from,size_t bytes) {
     return cudaMemcpyAsync(to,from,bytes,cudaMemcpyDeviceToHost,stream)==cudaSuccess;
   };
+  // Keep the chirp packet on the stack. A full packet includes the fp64
+  // QNM tables. Validate it once per launch, outside the graph loop.
+  const auto length=box.dimensions()[0];
+  std::vector<double> packet;
+  if (length>24) packet.resize(length);
+  double* host_box=packet.empty() ? box_h : packet.data();
   bool ok=copy(cfg_h,config.typed_data(),config_size * sizeof(double)) &&
-          copy(box_h,box.typed_data(),sizeof(box_h)) &&
+          copy(host_box,box.typed_data(),length * sizeof(double)) &&
           copy(meta_h,grid.typed_data()+12*places,sizeof(meta_h));
   for (int d=0;d<sites && ok;++d)
     ok=copy(bounds[d],data.typed_data()+4*((d+1)*rec-rows),4*rows*sizeof(float));
   if (cudaStreamSynchronize(stream)!=cudaSuccess || !ok) return {};
+  if (!valid_fast_shift(cfg_h,host_box,length,sites)) return {};
+  if (!packet.empty()) std::copy_n(host_box,24,box_h);
 #else
   std::copy_n(config.typed_data(),config_size,cfg_h);
   std::copy_n(box.typed_data(),24,box_h);
@@ -674,8 +750,16 @@ ffi::Error walk_call(
   const auto k=nodes+1, packed=gram_size(nodes,sigma.dimensions()[1]==20);
 #if defined(JIM_PIPELINED_WALKS) || defined(JIM_FAST_WALKS)
   const int64_t stride=1;
+#if defined(JIM_FAST_WALKS) && !defined(__CUDACC__)
+  if (!valid_fast_cpu_shift(config,box,sites) || work->dimensions()[1]!=stride)
+    return ffi::Error::InvalidArgument("Invalid fast CPU shift or candidate count");
+#elif defined(JIM_FAST_WALKS)
+  if (fit_size(box.dimensions()[0])<0)
+    return ffi::Error::InvalidArgument("Invalid fast CUDA time shift");
+#else
   if (fit_size(box.dimensions()[0])!=0 || work->dimensions()[1]!=stride)
     return ffi::Error::InvalidArgument("Pipeline requires one candidate and a chirp shift");
+#endif
 #else
   const auto stride=4*n+2*k+packed+sites*nodes*(3*nodes+11);
 #endif
@@ -706,9 +790,11 @@ ffi::Error walk_call(
 #endif
       config,box,grid,data,n);
   if (cfg.places!=n || cfg.n_edges<2 || cfg.n_edges>fast_edge_limit(sites))
-    return ffi::Error::InvalidArgument("Inconsistent fast walk grid metadata");
+    return ffi::Error::InvalidArgument("Inconsistent fast walk grid metadata or time shift");
+  if (w.speculative && !fast_pair_supported(cfg, steps))
+    return ffi::Error::InvalidArgument("Fast lookahead requires a two-site BBH grid of 33 to 64 edges");
 #ifdef __CUDACC__
-  const auto launch = fast_launch(cfg, int(rows));
+  const auto launch = fast_launch(cfg, int(rows), w.speculative, w.fit != 0);
   auto status = launch.configure();
   if (status == cudaSuccess) {
     void* args[] = {&w, &cfg};
@@ -745,6 +831,14 @@ ffi::Error walk_call(
 }
 }  // namespace
 #ifdef JIM_FAST_WALKS
+#ifdef JIM_FACTORED_FIT
+extern "C" int aligned_factored_fit_v1() { return 1; }
+#endif
+#ifdef __CUDACC__
+extern "C" int aligned_cuda_two_move_v1() { return 1; }
+extern "C" int aligned_cuda_phase_v1() { return 1; }
+extern "C" int aligned_cuda_paired_phase_v1() { return 1; }
+#endif
 #define JIM_WALK_HANDLER aligned_walk_fast
 #elif defined(JIM_CONCURRENT_WALKS)
 #define JIM_WALK_HANDLER aligned_walk_concurrent

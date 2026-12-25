@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#ifdef JIM_TRACE_FAST_PLAN
+#include <cstdio>
+#endif
 #include <cstring>
 #include <vector>
 #include "xla/ffi/api/ffi.h"
@@ -680,7 +683,11 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(de_transition, transition,
 #include "aligned_density.h"
 
 #ifdef RIPPLE_ALIGNED
+#ifdef __CUDACC__
 #include "aligned_exact.h"
+#else
+#include "aligned_exact_cpu.h"
+#endif
 #include "aligned_walk.h"
 #include "aligned_stage.h"
 #endif

@@ -4,6 +4,44 @@
 #include <algorithm>
 #include <numeric>
 #include <vector>
+#if defined(__CUDACC__) && defined(JIM_FAST_WALKS)
+#include <atomic>
+// Count successful graph attachments, not graph iterations or direct initial scores.
+static std::atomic<int> parallel_phase_nodes{0};
+extern "C" int aligned_parallel_phase_nodes() {
+  return parallel_phase_nodes.load(std::memory_order_relaxed);
+}
+static std::atomic<int> parallel_pair_nodes{0};
+extern "C" int aligned_parallel_pair_nodes() {
+  return parallel_pair_nodes.load(std::memory_order_relaxed);
+}
+
+// Keep the launch shape and function in the same specialization.
+template<int C>
+static FastLaunch parallel_plan(const FastConfigF32& cfg, int rows) {
+  auto plan = fast_plan<5, false, 2, 2, C, true>(cfg, rows);
+  plan.fn = reinterpret_cast<void*>(fast_constrained_walk<5,false,2,2,C,true,true>);
+  return plan;
+}
+
+// Inspect the attached node while its graph is still private to this call.
+// This counts graph construction. It cannot count iterations of a device loop.
+template<int C>
+static cudaError_t check_parallel_node(cudaGraphNode_t node, const FastConfigF32& cfg, int rows) {
+  cudaKernelNodeParams actual{};
+  const auto status = cudaGraphKernelNodeGetParams(node, &actual);
+  if (status != cudaSuccess) return status;
+  const auto threads = 32u * (5*C+1);
+  if (actual.func != reinterpret_cast<void*>(fast_constrained_walk<5,false,2,2,C,true,true>) ||
+      actual.gridDim.x != (unsigned(rows)+4)/5 || actual.gridDim.y != 1 || actual.gridDim.z != 1 ||
+      actual.blockDim.x != threads || actual.blockDim.y != 1 || actual.blockDim.z != 1 ||
+      actual.sharedMemBytes != fast_group_bytes<5,2,C>(cfg.places,false,cfg.shared_basis))
+    return cudaErrorInvalidConfiguration;
+  parallel_phase_nodes.fetch_add(1, std::memory_order_relaxed);
+  if constexpr (C == 3) parallel_pair_nodes.fetch_add(1, std::memory_order_relaxed);
+  return cudaSuccess;
+}
+#endif
 namespace {
 struct Population {
   Walk w;
@@ -297,10 +335,21 @@ struct StageGraph {
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, int(sort_smem)));
     STAGE_TRY(append(body,&sort,nullptr,sort_fn,sort_grid,sort_threads,args,sort_smem));
 
-    const auto launch = fast_launch(cfg, int(p.w.rows));
+    const int rows = int(p.w.rows);
+    if (p.w.fit && !parallel_phase_supported(cfg, p.w.fit))
+      return cudaErrorInvalidConfiguration;
+    const auto launch = !p.w.fit ? fast_launch(cfg,rows,p.w.speculative,false) :
+                        p.w.speculative ? parallel_plan<3>(cfg,rows) : parallel_plan<1>(cfg,rows);
     STAGE_TRY(launch.configure());
     STAGE_TRY(append(body,&walk,&sort,launch.fn,launch.groups,launch.threads,
                      walk_args,launch.bytes));
+    if (p.w.fit) {
+      if (p.w.speculative) {
+        STAGE_TRY(check_parallel_node<3>(walk,cfg,rows));
+      } else {
+        STAGE_TRY(check_parallel_node<1>(walk,cfg,rows));
+      }
+    }
     STAGE_TRY(append(body,&update,&walk,(void*)update_population,blocks,128,args));
     if (p.w.rows <= kFastCheckThreads) {
       STAGE_TRY(append(body,&check,&update,(void*)fast_check_population,1,kFastCheckThreads,args));
@@ -358,8 +407,16 @@ ffi::Error stage_call(
   const auto k=nodes+1, packed=gram_size(nodes,sigma.dimensions()[1]==20);
 #if defined(JIM_PIPELINED_WALKS) || defined(JIM_FAST_WALKS)
   const int64_t stride=1;
+#if defined(JIM_FAST_WALKS) && !defined(__CUDACC__)
+  if (!valid_fast_cpu_shift(config,box,sites) || work->dimensions()[1]!=stride)
+    return ffi::Error::InvalidArgument("Invalid fast CPU shift or candidate count");
+#elif defined(JIM_FAST_WALKS)
+  if (fit_size(box.dimensions()[0])<0)
+    return ffi::Error::InvalidArgument("Invalid fast CUDA time shift");
+#else
   if (fit_size(box.dimensions()[0])!=0 || work->dimensions()[1]!=stride)
     return ffi::Error::InvalidArgument("Pipeline requires one candidate and a chirp shift");
+#endif
 #else
   const auto stride=4*n+2*k+packed+sites*nodes*(3*nodes+11);
 #endif
@@ -396,7 +453,9 @@ ffi::Error stage_call(
 #endif
       config,box,grid,data,n);
   if (cfg.places!=n || cfg.n_edges<2 || cfg.n_edges>fast_edge_limit(sites))
-    return ffi::Error::InvalidArgument("Inconsistent fast stage grid metadata");
+    return ffi::Error::InvalidArgument("Inconsistent fast stage grid metadata or time shift");
+  if (w.speculative && !fast_pair_supported(cfg, steps))
+    return ffi::Error::InvalidArgument("Fast lookahead requires a two-site BBH grid of 33 to 64 edges");
 #endif
 #ifdef __CUDACC__
 #if CUDART_VERSION >= 12040
@@ -472,3 +531,4 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(JIM_STAGE_HANDLER,stage_call,
         .Ret<Points>().Ret<Points>().Ret<Draws>().Ret<Counts>().Ret<Draws>().Ret<Vector>()
         .Ret<Points>().Ret<Scores>().Ret<Counts>().Ret<Mask>().Ret<Matrix>());
 #undef JIM_STAGE_HANDLER
+#include "cuda_edge_stage.h"

@@ -106,6 +106,7 @@ def _bounded_prior(prior, coordinates, bounds, x):
     )
 
 
+_PRIOR_BLOCK = 8192
 _batch_prior = jax.jit(jax.vmap(_bounded_prior, in_axes=(None, None, None, 0)))
 
 
@@ -176,6 +177,52 @@ class Dense:
     def batch_prior(self, points):
         """Share the physical prior program across refits and corrections."""
         return _batch_prior(self.prior, self.coordinates, self.bounds, points)
+
+    def fixed_batch_prior(self, points):
+        """Use a fixed physical prior shape for pilot ranking and correction.
+
+        Only the compiled program is shared. Each call supplies this
+        model's own physical coordinates, bounds and normalized prior.
+        The final block repeats its last row and drops the padded scores.
+        """
+        return self._prior_blocks(points, self.batch_prior)
+
+    def _compile_fixed_prior(self):
+        """Keep all model values dynamic, including the normalized prior."""
+        return self._bind_fixed_prior(self._lower_fixed_prior().compile())
+
+    def _lower_fixed_prior(self):
+        spec = jax.ShapeDtypeStruct((_PRIOR_BLOCK, len(self.names)), np.float64)
+        return _batch_prior.lower(self.prior, self.coordinates, self.bounds, spec)
+
+    def _bind_fixed_prior(self, execute):
+        """Pass the current model on each block, even with a cached executable."""
+        args = (self.prior, self.coordinates, self.bounds)
+
+        def apply(points):
+            return self._prior_blocks(points, lambda block: execute(*args, block))
+
+        return apply
+
+    def _prior_blocks(self, points, evaluate):
+        x = np.asarray(points)
+        if (
+            x.ndim != 2
+            or not len(x)
+            or x.shape[1] != len(self.names)
+            or x.dtype != np.float64
+        ):
+            raise ValueError("Expected nonempty fp64 physical point rows")
+        width = _PRIOR_BLOCK
+        scores = np.empty(len(x), dtype=np.float64)
+        for start in range(0, len(x), width):
+            block = x[start : start + width]
+            n = len(block)
+            if n < width:
+                block = np.pad(block, ((0, width - n), (0, 0)), mode="edge")
+            values = np.asarray(evaluate(block))
+            scores[start : start + n] = values[:n]
+        return scores
 
     def log_likelihood(self, x):
         """Phase and calibration marginalized log likelihood relative to noise."""
@@ -316,6 +363,11 @@ def from_sums(sums, sigmas):
 
 def calibration_curve(f, cal):
     """Interpolate the mean calibration and spline basis, holding edge values outside the nodes."""
+    return _calibration_curve(f, cal, None)
+
+
+def _calibration_curve(f, cal, bases):
+    """Validate each site and share only its fixed spline matrix within this model."""
     from scipy.interpolate import CubicSpline
 
     f = np.asarray(f)
@@ -347,18 +399,26 @@ def calibration_curve(f, cal):
             or (key.startswith("sigma") and np.any(column < 0))
         ):
             raise ValueError("Invalid calibration prior")
-    x = np.where(
-        f < nodes[0] * (1 - 1e-9),
-        nodes[0],
-        np.where(f > nodes[-1] * (1 + 1e-9), nodes[-1], f),
-    )
-    basis = CubicSpline(log_nodes, np.eye(len(nodes)))(np.log(x))
+    key = None if bases is None else nodes.tobytes()
+    if bases is not None and key in bases:
+        basis, matrix = bases[key]
+    else:
+        x = np.where(
+            f < nodes[0] * (1 - 1e-9),
+            nodes[0],
+            np.where(f > nodes[-1] * (1 + 1e-9), nodes[-1], f),
+        )
+        basis = CubicSpline(log_nodes, np.eye(len(nodes)))(np.log(x))
+        matrix = basis
+        if bases is not None:
+            matrix = jnp.asarray(basis)
+            bases[key] = (basis, matrix)
     amp = 1 + basis @ cal["mu_A"]
     phase = basis @ cal["mu_phi"]
     factor = amp * (2 + 1j * phase) / (2 - 1j * phase)
     if not np.isfinite(factor).all() or np.any(amp == 0):
         raise ValueError("Singular calibration")
-    return basis, factor
+    return matrix, factor
 
 
 def network(names, *, fixed_geometry=False):
@@ -391,6 +451,7 @@ def from_band(
     product_kernel=None,
     waveform_kernel=None,
     fixed_geometry=False,
+    reuse_calibration_basis=False,
 ):
     """Build a phase- and calibration-marginalized aligned model in fp64.
 
@@ -406,6 +467,10 @@ def from_band(
     With fixed_geometry=True prepare the detector tensors, vertices and
     trigger angle once. Sky projection still follows each physical time.
 
+    With reuse_calibration_basis=True build one basis per distinct
+    calibration frequency vector for this grid. Each site still has
+    its own validation, mean curve, strain, weights and prior widths.
+
     A finite calibration shift at or above three sigma yields NaN by
     default. Explicitly enabling the phase-only fallback changes the
     likelihood. Inspect model.calibration(model.point(x)) for the decision.
@@ -414,6 +479,8 @@ def from_band(
     from jimgw.core.single_event import waveform
     from jimgw.core.single_event.time_utils import cached_greenwich_mean_sidereal_time
 
+    if type(reuse_calibration_basis) is not bool:
+        raise TypeError("reuse_calibration_basis must be a boolean")
     if not jax.config.x64_enabled:
         raise ValueError("Enable double precision")
     f = np.asarray(f)
@@ -450,10 +517,15 @@ def from_band(
     sigmas = []
     corrected_data = []
     corrected_weights = []
+    bases = {} if reuse_calibration_basis else None
     for det in detectors:
         cal = s["calibration"][det.name]
-        matrix, factor = calibration_curve(f, cal)
-        basis.append(jnp.asarray(matrix))
+        if bases is None:
+            matrix, factor = calibration_curve(f, cal)
+            basis.append(jnp.asarray(matrix))
+        else:
+            matrix, factor = _calibration_curve(f, cal, bases)
+            basis.append(matrix)
         strain, noise = data[det.name], psd[det.name]
         if (
             strain.shape != f.shape

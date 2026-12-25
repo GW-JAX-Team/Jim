@@ -34,6 +34,7 @@ def compile_native(
     shared_ratios=False,
     grouped_variant=None,
     fast=False,
+    fit_powers=False,
     native_arch=True,
     cache=None,
 ):
@@ -51,12 +52,17 @@ def compile_native(
     variant enables end-to-end float32 walks with out-of-cube skipping,
     coalesced per-bin B-spline contractions, -use_fast_math on CUDA and
     SIMD vectorization on CPU, alongside the fused fp64 exact likelihood.
+    With fast=True, fit_powers=True selects an experimental fp64
+    factorization only for full phase fits in the native walk. This
+    changes rounding and requires the extended fit packet.
     Pass a NativeCache to reuse a compatible build across processes.
     """
     source = Path(__file__).with_suffix(".cc")
     output = Path(directory).resolve() / f"aligned_{backend}.so"
     if type(fast) is not bool or type(native_arch) is not bool:
         raise ValueError("Expected boolean fast and native_arch flags")
+    if type(fit_powers) is not bool or (fit_powers and not fast):
+        raise ValueError("fit_powers requires a boolean flag and fast=True")
     if fast:
         if not waveform:
             raise ValueError("fast build requires waveform=True")
@@ -159,6 +165,9 @@ def compile_native(
             output = output.with_name("fast_" + output.name)
         if shared_ratios:
             output = output.with_name("shared_" + output.name)
+        if fit_powers:
+            args.append("-DJIM_FACTORED_FIT")
+            output = output.with_name("fit_powers_" + output.name)
         args.extend(["-O3", "-std=c++17", "-shared", f"-I{jax.ffi.include_dir()}"])
         if cache is None:
             subprocess.run([*args, str(source), "-o", str(output)], check=True)

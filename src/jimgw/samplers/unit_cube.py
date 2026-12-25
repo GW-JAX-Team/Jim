@@ -28,7 +28,7 @@ def validate_unit_cube_prior(n: int, log_prior_fn: Callable) -> None:
         raise ValueError("log_prior_fn must return a scalar log prior")
     if not jnp.allclose(lp_in, jnp.zeros_like(lp_in)):
         raise ValueError(
-            "log_prior_fn must return 0.0 for a uniform prior inside the unit cube."
+            "log_prior_fn must return 0.0 for all points in [0, 1]^n_dims. "
         )
     if not jnp.all(jnp.isnan(lp_out) | jnp.isneginf(lp_out)):
         raise ValueError(

@@ -1,7 +1,7 @@
 """Pydantic config models for the jim-run CLI pipeline.
 
-The CLI imports these models only when validating an analysis. Help and
-template generation do not need waveform or detector libraries.
+The detector presets require JAX in 64-bit mode, so they are loaded only when a
+model that names detectors is validated.
 
 Design intent: users specify *what* (prior bounds, waveform, sampler settings).
 The CLI figures out *how* (transforms, parameter conversions, consistency checks).
@@ -27,7 +27,6 @@ from jimgw.cli._utils import (
     EQUATORIAL_SKY_PARAMS,
     J_FRAME_SPIN_PARAMS,
 )
-from jimgw.core.single_event.detector import DETECTOR_PRESETS
 from jimgw.samplers.config import SamplerConfig
 
 logger = logging.getLogger(__name__)
@@ -56,6 +55,8 @@ class _DataBase(BaseModel):
     def _check_detectors(cls, v: list[str]) -> list[str]:
         if not v:
             raise ValueError("data.detectors must be a non-empty list")
+        from jimgw.core.single_event.detector import DETECTOR_PRESETS
+
         unknown = [d for d in v if d not in DETECTOR_PRESETS]
         if unknown:
             raise ValueError(
@@ -70,6 +71,8 @@ class _DataBase(BaseModel):
     @property
     def channel_names(self) -> list[str]:
         """Expand the selected presets in the order used to load data."""
+        from jimgw.core.single_event.detector import DETECTOR_PRESETS
+
         return [name for d in self.detectors for name in DETECTOR_PRESETS[d].names]
 
     @model_validator(mode="after")
@@ -79,6 +82,8 @@ class _DataBase(BaseModel):
             duplicates = sorted({n for n in names if names.count(n) > 1})
             raise ValueError(f"Duplicate detector channel(s): {duplicates}")
         if self.earth_rotation or self.finite_arm_length:
+            from jimgw.core.single_event.detector import DETECTOR_PRESETS
+
             eligible = [
                 k for k, spec in DETECTOR_PRESETS.items() if spec.extended_response
             ]
@@ -104,6 +109,8 @@ class GWOSCDataConfig(_DataBase):
 
     @model_validator(mode="after")
     def _check_trigger_inside_segment(self) -> "GWOSCDataConfig":
+        from jimgw.core.single_event.detector import DETECTOR_PRESETS
+
         available = [name for name, preset in DETECTOR_PRESETS.items() if preset.gwosc]
         unavailable = sorted(set(self.detectors).difference(available))
         if unavailable:

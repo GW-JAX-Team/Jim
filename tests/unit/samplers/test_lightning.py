@@ -80,7 +80,7 @@ def test_bad_schedule(settings):
 
 
 def test_invalid_prior_and_initial_state():
-    with pytest.raises(ValueError, match="uniform|unit"):
+    with pytest.raises(ValueError, match="must return 0"):
         make_sampler(log_prior_fn=likelihood)
     sampler = make_sampler()
     key = jax.random.key(1)

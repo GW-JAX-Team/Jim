@@ -184,8 +184,7 @@ jim-run bbh.toml
 ```
 
 Set `sampler.backend = "cuda"` on a machine with a CUDA-enabled JAX installation and NVCC.
-Use CUDA for three detectors.
-The two-detector path also supports `"cpu"`.
+Both backends support two or three detectors.
 Select the JAX platform matching the backend if more than one is installed.
 See the [native kernel limits](likelihood.md#native-walk-and-stage-limits).
 
@@ -239,6 +238,57 @@ Black hole runs use two pilots and tidal runs use one.
 The survivor count must be even and at least four.
 Choose `chunk_size` to divide both `delete` and `4 * live` in each stage.
 The templates use a stopping tolerance `dlogz = 0.1` and at most 1,000 batches per stage.
+
+### Choose the execution options
+
+The optional `[sampler.options]` table switches on faster execution paths.
+Every switch is a boolean and is off by default.
+Jim refuses an unsupported combination during `--check` or before sampling.
+
+| Option | Backend | Effect |
+| --- | --- | --- |
+| `final_edge_fit` | both | Fit the arrival time of the final stage from the phases of the likelihood pass. Requires IMRPhenomD and two detectors |
+| `correction_tables` | both | Reuse frequency powers during dense reweighting |
+| `fixed_prior_batch` | both | Evaluate the physical prior in one fixed shape |
+| `device_draws` | CUDA | Simulate the evidence uncertainty with random draws on the GPU |
+| `native_search` | CPU | Form the search templates with the native waveform |
+| `overlap_cpu_setup` | CPU | Prepare the prior and proposals during the search. Requires `fixed_prior_batch` |
+| `overlap_initial_compile` | CPU | Compile the initial draws during the search |
+| `shared_initial_shape` | CPU | Use one program for the initial draws of all stages |
+| `reuse_bin_geometry` | CPU | Keep the bin edges between stages |
+| `compiled_refit_delays` | CPU | Compute the detector delays of a refit in one program |
+| `fixed_export_batch` | CPU | Convert the samples to physical parameters in blocks of one shape. Excludes `final_edge_fit` |
+
+`final_edge_fit` changes the proposed arrival times, so the samples differ from a run without it.
+`device_draws` changes the simulated evidence error only.
+The other switches can change results through rounding.
+
+For a black hole binary on two detectors and the CPU, use these settings.
+
+```toml
+[sampler.options]
+final_edge_fit = true
+correction_tables = true
+fixed_prior_batch = true
+native_search = true
+overlap_cpu_setup = true
+overlap_initial_compile = true
+shared_initial_shape = true
+reuse_bin_geometry = true
+compiled_refit_delays = true
+```
+
+For a neutron star binary on the CPU, replace `final_edge_fit` with `fixed_export_batch`.
+On CUDA, set `chunk_size = "all"` in `[sampler]` to evaluate each initial batch in one call, and use these settings.
+Leave out `final_edge_fit` for a neutron star binary.
+
+```toml
+[sampler.options]
+final_edge_fit = true
+correction_tables = true
+fixed_prior_batch = true
+device_draws = true
+```
 
 ### Read the result
 

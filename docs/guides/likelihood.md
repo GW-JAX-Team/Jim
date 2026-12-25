@@ -503,7 +503,7 @@ requires at least three fit edges.
   and positive.
 
 The fast variant requires ten calibration nodes per detector.
-It supports up to 320 bin edges for two detectors on CPU and CUDA, and up to 1,024 edges for three detectors on CUDA.
+It supports up to 320 bin edges for two detectors and up to 1,024 edges for three detectors, on CPU and CUDA.
 For example, to analyze a tidal signal from H1, L1 and V1, supply the data, noise spectra and calibration for all three sites, set `settings["detectors"] = ["H1", "L1", "V1"]` and use `detector_frame=False`.
 The walk and stage handlers check the detector dimensions, calibration layout and packed table metadata before launching the sampler.
 Available memory can impose smaller limits.

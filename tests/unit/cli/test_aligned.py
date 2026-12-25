@@ -56,16 +56,142 @@ def test_check_band(tmp_path, profile):
     assert "L1_psd" in failed.output
 
 
-def test_reject_cpu_three_sites(tmp_path):
-    path, raw = template(tmp_path, "aligned-bns")
-    raw["sampler"]["backend"] = "cpu"
+@pytest.mark.parametrize("backend", ["cpu", "cuda"])
+def test_reject_single_site(tmp_path, backend):
+    path, raw = template(tmp_path)
+    raw["sampler"]["backend"] = backend
+    raw["data"]["detectors"] = ["H1"]
     path.write_text(tomli_w.dumps(raw))
     result = CliRunner().invoke(app, [str(path), "--check"])
     assert result.exit_code == 2
-    assert (
-        "cpu (2 detectors)" in result.output
-        and "cuda (2 or 3 detectors)" in result.output
-    )
+    assert f"{backend} (2 or 3 detectors)" in result.output
+
+
+CPU = {
+    "correction_tables": True,
+    "fixed_prior_batch": True,
+    "native_search": True,
+    "overlap_cpu_setup": True,
+    "overlap_initial_compile": True,
+    "shared_initial_shape": True,
+    "reuse_bin_geometry": True,
+    "compiled_refit_delays": True,
+}
+CUDA = {"correction_tables": True, "fixed_prior_batch": True, "device_draws": True}
+SETUPS = [
+    ("aligned-bbh", "cpu", {**CPU, "final_edge_fit": True}),
+    ("aligned-bbh", "cuda", {**CUDA, "final_edge_fit": True}),
+    ("aligned-bns", "cpu", {**CPU, "fixed_export_batch": True}),
+    ("aligned-bns", "cuda", CUDA),
+]
+
+
+def configure(raw, backend, options):
+    raw["sampler"]["backend"] = backend
+    raw["sampler"]["options"] = options
+    if backend == "cuda":
+        raw["sampler"]["chunk_size"] = "all"
+
+
+@pytest.mark.parametrize(("profile", "backend", "options"), SETUPS)
+def test_options_reach_sampler(tmp_path, monkeypatch, profile, backend, options):
+    """Load each file and record what the staged sampler receives."""
+    import jax
+    from ripplegw.waveforms.cbc import native as waveform
+
+    from jimgw.cli import _aligned
+    from jimgw.core.single_event import fused
+    from jimgw.core.single_event.aligned import edge_stage, native, staged
+
+    path, raw = template(tmp_path, profile)
+    configure(raw, backend, options)
+    path.write_text(tomli_w.dumps(raw))
+    np.savez(tmp_path / raw["data"]["path"], **band(raw))
+    checked = CliRunner().invoke(app, [str(path), "--check"])
+    assert checked.exit_code == 0, checked.output
+    cfg = _aligned.AlignedConfig.model_validate(tomllib.loads(path.read_text()))
+    seen = {}
+
+    class Device:
+        platform = "gpu" if backend == "cuda" else "cpu"
+        device_kind = "test"
+        compute_capability = "8.0"
+
+    def build(*args, cache, **kwargs):
+        seen["cache"] = cache
+        return tmp_path / "library.so"
+
+    def scorer(lib, target, **kwargs):
+        return tuple(sorted(kwargs.items()))
+
+    def record(*args, **kwargs):
+        seen.update(kwargs)
+
+    monkeypatch.setattr(jax, "devices", lambda: [Device()])
+    monkeypatch.setattr(fused, "compile_native", build)
+    monkeypatch.setattr(fused, "register_bins", scorer)
+    monkeypatch.setattr(waveform, "register", scorer)
+    monkeypatch.setattr(native, "register", scorer)
+    monkeypatch.setattr(native, "register_walk", scorer)
+    monkeypatch.setattr(native, "register_exact", scorer)
+    monkeypatch.setattr(staged, "run", record)
+    _aligned._sample(cfg, ({}, None, None, None), tmp_path)
+    fields = set(_aligned._Options.model_fields) - {"correction_tables"}
+    assert {name for name in fields if seen[name]} == set(options) - {
+        "correction_tables"
+    }
+    assert dict(seen["correction_kernel"]) == {
+        "precompute_powers": True,
+        "compact": backend == "cpu",
+    }
+    assert seen["exact_kernel"] == ()
+    assert seen["chunk_size"] == (None if backend == "cuda" else 128)
+    edge = backend == "cpu" and "final_edge_fit" in options
+    assert isinstance(seen["cache"], edge_stage.StageAdapter) is edge
+
+
+def test_options_default_off(tmp_path):
+    from jimgw.cli._aligned import AlignedConfig
+
+    _, raw = template(tmp_path)
+    cfg = AlignedConfig.model_validate(raw)
+    assert not any(cfg.sampler.options.model_dump().values())
+    assert cfg.sampler.chunk_size == 128
+
+
+@pytest.mark.parametrize(
+    ("profile", "backend", "options", "name"),
+    [
+        ("aligned-bns", "cuda", {"final_edge_fit": True}, "final_edge_fit"),
+        ("aligned-bbh", "cpu", {"device_draws": True}, "device_draws"),
+        ("aligned-bbh", "cuda", {"native_search": True}, "native_search"),
+        ("aligned-bbh", "cpu", {"overlap_cpu_setup": True}, "fixed_prior_batch"),
+        (
+            "aligned-bbh",
+            "cpu",
+            {"fixed_export_batch": True, "final_edge_fit": True},
+            "fixed_export_batch",
+        ),
+        ("aligned-bbh", "cpu", {"typo": True}, "typo"),
+        ("aligned-bbh", "cpu", {"native_search": 1}, "native_search"),
+    ],
+)
+def test_refused_options(tmp_path, profile, backend, options, name):
+    path, raw = template(tmp_path, profile)
+    configure(raw, backend, options)
+    path.write_text(tomli_w.dumps(raw))
+    result = CliRunner().invoke(app, [str(path), "--check"])
+    assert result.exit_code == 2
+    assert name in result.output
+
+
+def test_refused_full_batch(tmp_path):
+    path, raw = template(tmp_path)
+    raw["sampler"]["chunk_size"] = "all"
+    path.write_text(tomli_w.dumps(raw))
+    result = CliRunner().invoke(app, [str(path), "--check"])
+    assert result.exit_code == 2
+    assert "chunk_size" in result.output
 
 
 @pytest.mark.parametrize("sampler", ["lightning", "aligned"])

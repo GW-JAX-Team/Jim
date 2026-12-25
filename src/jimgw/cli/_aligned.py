@@ -41,7 +41,7 @@ class _OpenData(GWOSCDataConfig):
 NativeApproximant = Literal["IMRPhenomD", "IMRPhenomD_NRTidalv2"]
 NativeBackend = Literal["cpu", "cuda"]
 NATIVE_NETWORK_SIZES: dict[NativeBackend, tuple[int, ...]] = {
-    "cpu": (2,),
+    "cpu": (2, 3),
     "cuda": (2, 3),
 }
 
@@ -87,6 +87,48 @@ class _Stage(_Section):
         return self
 
 
+_CPU_OPTIONS = (
+    "native_search",
+    "overlap_cpu_setup",
+    "overlap_initial_compile",
+    "shared_initial_shape",
+    "reuse_bin_geometry",
+    "compiled_refit_delays",
+    "fixed_export_batch",
+)
+
+
+class _Options(_Section):
+    final_edge_fit: bool = Field(default=False, strict=True)
+    correction_tables: bool = Field(default=False, strict=True)
+    fixed_prior_batch: bool = Field(default=False, strict=True)
+    device_draws: bool = Field(default=False, strict=True)
+    native_search: bool = Field(default=False, strict=True)
+    overlap_cpu_setup: bool = Field(default=False, strict=True)
+    overlap_initial_compile: bool = Field(default=False, strict=True)
+    shared_initial_shape: bool = Field(default=False, strict=True)
+    reuse_bin_geometry: bool = Field(default=False, strict=True)
+    compiled_refit_delays: bool = Field(default=False, strict=True)
+    fixed_export_batch: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def _pairs(self):
+        if self.overlap_cpu_setup and not self.fixed_prior_batch:
+            raise ValueError("overlap_cpu_setup requires fixed_prior_batch = true")
+        if self.fixed_export_batch and self.final_edge_fit:
+            raise ValueError("fixed_export_batch excludes final_edge_fit")
+        return self
+
+    def check_backend(self, backend: NativeBackend) -> None:
+        """Refuse switches that the selected backend does not implement."""
+        names = _CPU_OPTIONS if backend == "cuda" else ("device_draws",)
+        wrong = [name for name in names if getattr(self, name)]
+        if wrong:
+            raise ValueError(
+                f"sampler.options does not support {', '.join(wrong)} on {backend}"
+            )
+
+
 class _Sampler(_Section):
     type: LightningSamplerType
     backend: NativeBackend
@@ -94,7 +136,8 @@ class _Sampler(_Section):
     final: _Stage
     dlogz: float = Field(default=0.1, gt=0, strict=True)
     max_iter: int = Field(default=1000, gt=0, lt=2**31, strict=True)
-    chunk_size: int = Field(default=128, gt=0, strict=True)
+    chunk_size: Annotated[int, Field(gt=0, strict=True)] | Literal["all"] = 128
+    options: _Options = Field(default_factory=_Options)
 
 
 class _Output(_Section):
@@ -142,11 +185,19 @@ class AlignedConfig(_Section):
             )
         if tidal and p.q_min > 0.9:
             raise ValueError("The tidal search needs prior.q_min <= 0.9")
+        options = self.sampler.options
+        options.check_backend(self.sampler.backend)
+        if options.final_edge_fit and (tidal or len(names) != 2):
+            raise ValueError(
+                "sampler.options.final_edge_fit requires IMRPhenomD and two detectors"
+            )
+        chunk = self.sampler.chunk_size
+        if chunk == "all":
+            if self.sampler.backend != "cuda":
+                raise ValueError('sampler.chunk_size = "all" requires backend = "cuda"')
+            chunk = 1
         for stage in (self.sampler.pilot, self.sampler.final):
-            if (
-                stage.delete % self.sampler.chunk_size
-                or (4 * stage.live) % self.sampler.chunk_size
-            ):
+            if stage.delete % chunk or (4 * stage.live) % chunk:
                 raise ValueError(
                     "sampler.chunk_size must divide delete and 4 * live in both stages"
                 )
@@ -286,7 +337,7 @@ def _sample(cfg: AlignedConfig, band, directory):
         ) from exc
 
     from jimgw.core.single_event import fused
-    from jimgw.core.single_event.aligned import native, staged
+    from jimgw.core.single_event.aligned import edge_stage, native, staged
     from jimgw.core.single_event.native_cache import NativeCache
 
     opt = cfg.sampler
@@ -302,9 +353,14 @@ def _sample(cfg: AlignedConfig, band, directory):
     )
     logger.info("Preparing native %s kernels for %s", backend, device.device_kind)
     cache = NativeCache()
+    switches = opt.options.model_dump()
+    tables = switches.pop("correction_tables")
+    builder = cache
+    if backend == "cpu" and switches["final_edge_fit"]:
+        builder = edge_stage.StageAdapter(cache)
     start = perf_counter()
     lib = fused.compile_native(
-        directory, backend, architecture=arch, waveform=True, fast=True, cache=cache
+        directory, backend, architecture=arch, waveform=True, fast=True, cache=builder
     )
     bindings = {
         "bin_kernel": fused.register_bins(lib, backend, project=True),
@@ -313,6 +369,10 @@ def _sample(cfg: AlignedConfig, band, directory):
         "walk_kernel": native.register_walk(lib, backend, stage=True),
         "exact_kernel": native.register_exact(lib, backend),
     }
+    if tables:
+        bindings["correction_kernel"] = native.register_exact(
+            lib, backend, precompute_powers=True, compact=backend == "cpu"
+        )
     build = perf_counter() - start
     logger.info("Native library cache: %s", cache.status)
     logger.info("Running search, pilots, final sampling and dense reweighting")
@@ -321,12 +381,13 @@ def _sample(cfg: AlignedConfig, band, directory):
         seed=cfg.seed,
         pilot=staged.Schedule(**opt.pilot.model_dump()),
         final=staged.Schedule(**opt.final.model_dump()),
-        chunk_size=opt.chunk_size,
+        chunk_size=None if opt.chunk_size == "all" else opt.chunk_size,
         dlogz=opt.dlogz,
         max_iter=opt.max_iter,
         binned_reweight=True,
         fixed_geometry=True,
         banded=True,
+        **switches,
         **bindings,
     )
     jax.effects_barrier()
@@ -364,6 +425,7 @@ def _write_results(
         "detectors": cfg.data.detectors,
         "waveform": cfg.waveform.approximant,
         "seed": cfg.seed,
+        "options": cfg.sampler.options.model_dump(),
         "parameters": names,
         "start_time": settings["start"],
         "df": settings["df"],

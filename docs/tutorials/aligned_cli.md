@@ -143,7 +143,8 @@ jim-run --init gw170817.toml --profile aligned-bns
 Set `data.path` to the [conditioned NPZ file](../guides/cli.md#use-conditioned-data) containing strain, noise spectra and calibration arrays for all three sites.
 Set `data.start_time` to the GPS epoch of the first sample and `data.trigger_time` to the event time.
 Check the fixed sky coordinates, tidal bound and [prior and schedule](../guides/cli.md#choose-the-prior-and-schedule) against your analysis.
-This template uses one pilot and requires CUDA for the three-detector walk.
+This template uses one pilot and selects CUDA.
+Set `backend = "cpu"` to run it without a GPU.
 
 ```bash
 jim-run gw170817.toml --check

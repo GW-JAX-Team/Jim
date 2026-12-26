@@ -33,7 +33,7 @@ All four profiles select `type = "lightning"`.
 | `aligned-gwosc` | `cpu` or `cuda` | IMRPhenomD with open data | Weighted rows in `posterior.npz` |
 | `aligned-file` | `cpu` or `cuda` | IMRPhenomD with local strain and PSD files | Weighted rows in `posterior.npz` |
 | `aligned-bbh` | `cpu` or `cuda` | IMRPhenomD with conditioned data | Weighted rows in `posterior.npz` |
-| `aligned-bns` | `cuda` for three detectors, `cpu` also available for two | IMRPhenomD_NRTidalv2 with conditioned data | Weighted rows in `posterior.npz` |
+| `aligned-bns` | `cpu` or `cuda` | IMRPhenomD_NRTidalv2 with conditioned data | Weighted rows in `posterior.npz` |
 
 ### Run a precessing example
 
@@ -75,7 +75,7 @@ If the backend cannot use your choices, Jim exits with an error before sampling.
 
 The standard JAX backend uses the frequency-domain compact binary models registered by the installed version of ripple.
 The native CPU and CUDA kernels currently accept IMRPhenomD and IMRPhenomD_NRTidalv2 on distinct sites drawn from H1, L1 and V1.
-Choose two sites for CPU and two or three for CUDA.
+Choose two or three sites.
 
 ### Switch an existing standard configuration to Lightning
 

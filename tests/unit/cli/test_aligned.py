@@ -376,9 +376,7 @@ def test_config_errors_precede_loading(tmp_path, section, key, value, message):
     assert message in result.output
 
 
-@pytest.mark.parametrize(
-    "fault", ["extra", "empty", "shape", "psd", "grid", "nodes"]
-)
+@pytest.mark.parametrize("fault", ["extra", "empty", "shape", "psd", "grid", "nodes"])
 def test_band_errors(tmp_path, fault):
     path, raw = template(tmp_path)
     arrays = band(raw)

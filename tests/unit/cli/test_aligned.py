@@ -377,7 +377,7 @@ def test_config_errors_precede_loading(tmp_path, section, key, value, message):
 
 
 @pytest.mark.parametrize(
-    "fault", ["extra", "empty", "shape", "psd", "grid", "nodes", "width"]
+    "fault", ["extra", "empty", "shape", "psd", "grid", "nodes"]
 )
 def test_band_errors(tmp_path, fault):
     path, raw = template(tmp_path)
@@ -392,14 +392,29 @@ def test_band_errors(tmp_path, fault):
         arrays["L1_psd"][10] = np.inf
     elif fault == "grid":
         arrays["grid"][3] += 0.01
-    elif fault == "width":
-        arrays["H1_sigma_A"][2] = 0.0
     else:
         arrays["H1_f"] = np.ones(9)
     np.savez(tmp_path / raw["data"]["path"], **arrays)
     result = CliRunner().invoke(app, [str(path), "--check"])
     assert result.exit_code == 2
     assert "Aligned analysis error" in result.output
+
+
+@pytest.mark.parametrize("key", ["sigma_A", "sigma_phi"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    ("width", "accepted"),
+    [(0.0, False), (1e-8, False), (1e-5, True), (1e3, True), (1e9, False)],
+)
+def test_calibration_width_range(tmp_path, key, dtype, width, accepted):
+    path, raw = template(tmp_path)
+    arrays = band(raw)
+    arrays[f"H1_{key}"] = arrays[f"H1_{key}"].astype(dtype)
+    arrays[f"H1_{key}"][2] = width
+    np.savez(tmp_path / raw["data"]["path"], **arrays)
+    result = CliRunner().invoke(app, [str(path), "--check"])
+    assert result.exit_code == (0 if accepted else 2), result.output
+    assert ("standard deviations must be from" in result.output) is not accepted
 
 
 def test_template_cannot_overwrite(tmp_path):

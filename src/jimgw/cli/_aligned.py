@@ -32,6 +32,8 @@ logger = logging.getLogger(__name__)
 
 # The native walk needs positive calibration widths. This one has no visible effect.
 _IDENTITY_WIDTH = 1e-5
+# Far outside this range the single-precision determinant is not finite on CUDA.
+_WIDTH_RANGE = (_IDENTITY_WIDTH, 1e3)
 
 
 class _Section(BaseModel):
@@ -427,8 +429,12 @@ def prepare(cfg: AlignedConfig, base: Path):
             raise ValueError(
                 f"{d} calibration arrays must each have ten floating-point entries"
             )
-        if not all((cal[d][key] > 0).all() for key in ("sigma_A", "sigma_phi")):
-            raise ValueError(f"{d} calibration standard deviations must be positive")
+        low, high = _WIDTH_RANGE
+        widths = (cal[d]["sigma_A"], cal[d]["sigma_phi"])
+        if not all(((w >= low) & (w <= high)).all() for w in widths):
+            raise ValueError(
+                f"{d} calibration standard deviations must be from {low:g} to {high:g}"
+            )
         calibration_curve(f, cal[d])
     p = cfg.prior
     settings = {

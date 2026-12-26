@@ -206,6 +206,8 @@ Supply a common band with exactly the following arrays, repeating the H1 entries
 | `H1_mu_A`, `H1_sigma_A` | Ten fractional amplitude means, and standard deviations relative to the mean-corrected amplitude |
 | `H1_mu_phi`, `H1_sigma_phi` | Ten phase means and standard deviations in radians |
 
+All calibration standard deviations must be from $10^{-5}$ to $10^3$.
+
 For example, write the arrays from your conditioning code with NumPy.
 
 ```python

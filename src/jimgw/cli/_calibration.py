@@ -66,6 +66,10 @@ def read_envelope(
         return InterpolatedUnivariateSpline(np.log(f), values)(np.log(nodes))
 
     mean = at_nodes(amp - 1)
+    if np.any(mean <= -1):
+        raise ValueError(
+            f"Calibration envelope {path} has an interpolated amplitude that is not positive"
+        )
     return {
         "f": nodes,
         "mu_A": mean,

@@ -4,6 +4,7 @@ import json
 import logging
 import math
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -630,7 +631,17 @@ def run_aligned(cfg: AlignedConfig, config: Path, text: bytes, *, check: bool) -
         (output / "config.toml").write_bytes(text)
         result, build, device, cache_status = _sample(cfg, band, folder)
         _write_results(output, cfg, band, result, build, device, cache_status)
-        if dest.exists() or dest.is_symlink():
-            raise FileExistsError(f"Output directory appeared during the run: {dest}")
-        output.rename(dest)
+        try:
+            # Claim the name first, because a rename replaces an empty directory.
+            dest.mkdir()
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"Output directory appeared during the run: {dest}"
+            ) from exc
+        try:
+            output.rename(dest)
+        except OSError:
+            with suppress(OSError):
+                dest.rmdir()
+            raise
     return f"Saved summary.json, posterior.npz and config.toml in {dest}"

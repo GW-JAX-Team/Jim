@@ -278,6 +278,40 @@ def test_saved_files(tmp_path, monkeypatch, fault):
     assert (dest / "config.toml").read_bytes() == original
 
 
+@pytest.mark.parametrize("moment", ["sampling", "publishing"])
+def test_another_run_cannot_share_the_output(tmp_path, monkeypatch, moment):
+    """Refuse a directory that appears during the run, and hold the name while publishing."""
+    from pathlib import Path
+
+    from jimgw.cli import _aligned
+
+    path, raw = template(tmp_path)
+    np.savez(tmp_path / raw["data"]["path"], **band(raw))
+    dest = tmp_path / raw["output"]["dir"]
+    rename = Path.rename
+
+    def sample(*args):
+        if moment == "sampling":
+            dest.mkdir()
+        return None, 0.0, "device", "hit"
+
+    def publish(source, target):
+        with pytest.raises(FileExistsError):
+            dest.mkdir()
+        return rename(source, target)
+
+    monkeypatch.setattr(_aligned, "_sample", sample)
+    monkeypatch.setattr(_aligned, "_write_results", lambda *_: None)
+    monkeypatch.setattr(Path, "rename", publish)
+    result = CliRunner().invoke(app, [str(path)])
+    if moment == "sampling":
+        assert result.exit_code != 0
+        assert not any(dest.iterdir())
+    else:
+        assert result.exit_code == 0, result.output
+        assert (dest / "config.toml").exists()
+
+
 def test_refused_full_batch(tmp_path):
     path, raw = template(tmp_path)
     raw["sampler"]["chunk_size"] = "all"

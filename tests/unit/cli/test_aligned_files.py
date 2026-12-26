@@ -137,7 +137,7 @@ def test_zero_width_gets_the_floor(tmp_path):
     np.testing.assert_array_equal(prior["sigma_phi"], 1e-5)
 
 
-@pytest.mark.parametrize("fault", ["columns", "order", "amplitude", "nan"])
+@pytest.mark.parametrize("fault", ["columns", "order", "amplitude", "nan", "overshoot"])
 def test_bad_envelope(tmp_path, fault):
     path = tmp_path / "e.txt"
     envelope(path)
@@ -148,11 +148,19 @@ def test_bad_envelope(tmp_path, fault):
         table = table[::-1]
     elif fault == "amplitude":
         table[3, 3] = 0
+    elif fault == "overshoot":
+        # The amplitudes are positive, but the cubic between them is not.
+        table = np.ones((4, 7))
+        table[:, 0] = np.geomspace(20, 896, 4)
+        table[1:3, 1] = 0.01
+        table[:, 3], table[:, 5] = 0.005, 2
+        table[:, [2, 4, 6]] = 0
     else:
         table[3, 2] = np.nan
     np.savetxt(path, table)
+    correction = "template" if fault == "overshoot" else "data"
     with pytest.raises(ValueError, match="Calibration envelope"):
-        read_envelope(path, 20, 896, "data", min_width=1e-5)
+        read_envelope(path, 20, 896, correction, min_width=1e-5)
 
 
 @pytest.mark.parametrize(

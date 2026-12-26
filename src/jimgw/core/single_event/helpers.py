@@ -82,8 +82,8 @@ def get_default_sample_transforms(
         detector_frame_sky: Sample ``ra``/``dec`` as ``azimuth``/``zenith`` relative to
             the baseline of ``ifos[0]`` and ``ifos[1]``.
         space: ``"default"`` keeps each parameter in its prior range.
-            ``"unit_cube"`` maps every sampling parameter to [0, 1], as the NS AW
-            sampler requires; it raises if a prior cannot be mapped exactly, e.g.
+            ``"unit_cube"`` maps every sampling parameter to [0, 1], as NS AW and
+            Lightning require. It raises if a prior cannot be mapped exactly, e.g.
             ``t_c`` in the detector frame or a non-isotropic ``ra``/``dec``.
             ``"unbounded"`` maps every sampling parameter to the real line (its
             unit-cube map, then a logit), as the SMC sampler prefers, except the
@@ -134,13 +134,14 @@ def get_default_sample_transforms(
         ra_prior = find_specific_prior(prior, "ra")
         isotropic_sky = (
             isinstance(ra_prior, UniformPrior)
-            and bool(jnp.isclose(ra_prior.xmax - ra_prior.xmin, 2 * jnp.pi))
+            and bool(jnp.isclose(ra_prior.xmin, 0.0))
+            and bool(jnp.isclose(ra_prior.xmax, 2 * jnp.pi))
             and isinstance(find_specific_prior(prior, "dec"), CosinePrior)
         )
         if not isotropic_sky:
             raise ValueError(
                 "space='unit_cube' with detector_frame_sky=True assumes an isotropic "
-                "sky prior (ra uniform over one period, dec cosine). Put the prior on "
+                "sky prior (ra uniform from 0 to 2 pi, dec cosine). Put the prior on "
                 "azimuth/zenith instead, or pass detector_frame_sky=False to map "
                 "ra/dec directly."
             )
@@ -379,8 +380,8 @@ def get_default_periodic(
     Args:
         prior: The prior Jim will sample.
         sample_transforms: The sample transforms Jim will use.  If they map onto [0, 1]
-            (``space="unit_cube"`` of ``get_default_sample_transforms``, for the NS AW
-            sampler), the result is the list of names of the unit-cube parameters,
+            (``space="unit_cube"`` of ``get_default_sample_transforms``, for NS AW and
+            Lightning), the result is the list of names of the unit-cube parameters,
             whose bounds are implicit; otherwise it is a dict with bounds.
 
     Returns:

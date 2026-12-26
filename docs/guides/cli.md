@@ -13,10 +13,355 @@ jim-run [CONFIG] [OPTIONS]
 | --- | --- |
 | `CONFIG` | Path to the TOML config file |
 | `--init PATH` | Write a GW150914-style template config to `PATH` and exit |
+| `--profile NAME` | Select a template with `--init` |
+| `--lightning-options` | List the installed waveform and detector choices for each Lightning backend and exit |
+| `--check` | Validate settings and aligned local files without sampling |
 | `--verbose`, `-v` | Enable DEBUG-level logging |
 | `--help` | Show usage and exit |
 
 ---
+
+## Choose a Lightning backend
+
+Run `jim-run --lightning-options` to see the choices available in your installation.
+Start with a profile that matches the likelihood you want to sample.
+All four profiles select `type = "lightning"`.
+
+| Profile | Backend | Inputs | Result |
+| --- | --- | --- | --- |
+| `lightning-precessing` | `jax` | Standard Jim likelihood, here IMRPhenomPv2 with open data | Equal-weight draws in `samples.npz` |
+| `aligned-gwosc` | `cpu` or `cuda` | IMRPhenomD with open data | Weighted rows in `posterior.npz` |
+| `aligned-file` | `cpu` or `cuda` | IMRPhenomD with local strain and PSD files | Weighted rows in `posterior.npz` |
+| `aligned-bbh` | `cpu` or `cuda` | IMRPhenomD with conditioned data | Weighted rows in `posterior.npz` |
+| `aligned-bns` | `cpu` or `cuda` | IMRPhenomD_NRTidalv2 with conditioned data | Weighted rows in `posterior.npz` |
+
+### Run a precessing example
+
+```bash
+jim-run --init precessing.toml --profile lightning-precessing
+jim-run precessing.toml --check
+jim-run precessing.toml
+```
+
+The offline check builds the selected waveform, detector network, prior and parameter transforms.
+It reports the waveform and ordered detector channels and checks for missing or unused parameters.
+It cannot establish data coverage, device availability or convergence.
+The last command downloads H1 and L1 data for GW150914 and runs a single nested sampling stage with the standard Jim likelihood.
+The example samples all six Cartesian spin components independently and uniformly between -0.5 and 0.5.
+These illustrative priors keep both spin magnitudes below one and favour some orientations over others.
+Choose priors and check convergence for your analysis before interpreting the samples.
+
+### Choose the waveform and network independently
+
+The profile supplies a starting file. You can edit the following fields in its existing sections, keeping the remaining settings.
+This example puts Livingston first. If you enable detector-frame time transforms, the first detector sets the time reference.
+
+```toml
+[data]
+detectors = ["L1", "H1"]
+
+[waveform]
+approximant = "IMRPhenomPv2"
+
+[sampler]
+type = "lightning"
+backend = "jax"
+```
+
+Changing the waveform may also require changing the prior, fixed parameters and marginalizations.
+For example, IMRPhenomPv2 needs the in-plane spin components in addition to the aligned components.
+Run `jim-run precessing.toml --check` again after editing.
+If the backend cannot use your choices, Jim exits with an error before sampling.
+
+The standard JAX backend uses the frequency-domain compact binary models registered by the installed version of ripple.
+The native CPU and CUDA kernels currently accept IMRPhenomD and IMRPhenomD_NRTidalv2 on distinct sites drawn from H1, L1 and V1.
+Choose two or three sites.
+
+### Switch an existing standard configuration to Lightning
+
+To adapt a standard Jim file, keep `[data]`, `[likelihood]`, `[waveform]`, `[prior]` and `[output]`.
+Replace the entire `[sampler]` table, removing options from the old sampler.
+If your prior uses geocentric `t_c`, set `detector_frame_time = false` in `[sampling]` to preserve that prior.
+
+```toml
+[sampling]
+detector_frame_time = false
+detector_frame_sky = false
+
+[sampler]
+type = "lightning"
+backend = "jax"
+n_live = 512
+n_delete = 128
+steps = 112
+chunk_size = 8
+max_iter = 1000
+dlogz = 0.1
+```
+
+The JAX backend uses the device selected by JAX.
+It evaluates the configured likelihood directly, without the native search, pilot refits or separate dense correction.
+Changing only `backend` in a native profile will leave the wrong data and prior format.
+Jim rejects incompatible configurations and never substitutes another waveform or backend.
+
+The example writes `output/precessing/config.final.toml` and `samples.npz` with physical parameter arrays and corresponding `log_likelihood` values.
+Read `log_Z`, `log_Z_error`, `remaining_dlogz` and `ess` from `diagnostics.json`.
+The ESS describes the quadrature weights before resampling and does not measure autocorrelation.
+Inspect per-batch acceptance counts in `diagnostics.npz` under `n_accept_history`.
+See [Lightning in Python](samplers.md#lightning) for the sampling interface.
+
+## Fast aligned analyses
+
+For a worked example, follow the [aligned CLI tutorial](../tutorials/aligned_cli.md).
+
+Use Lightning for a template search, pilot runs, dense refits, a final nested sampling run and dense reweighting in one command.
+Select `type = "lightning"` and `backend = "cpu"` or `"cuda"` in a native profile.
+Jim also accepts `type = "aligned"` as an alias on this path.
+
+### Start with open data
+
+Install Jim with a ripple version providing the native aligned waveforms.
+From a Jim checkout with the paired ripple checkout beside it, use a fresh environment.
+
+```bash
+python -m pip install -e ../ripple -e .
+jim-run --init gw150914.toml --profile aligned-gwosc
+jim-run gw150914.toml --check
+jim-run gw150914.toml
+```
+
+This example uses H1 and L1 on the CPU and needs a C++ compiler, with OpenMP on Linux.
+The check validates the settings offline.
+The run downloads GWOSC strain and estimates the noise spectra using the preceding data.
+The template sets `calibration = "identity"` and treats the strain calibration as exact.
+Jim does this with a calibration uncertainty of 1e-5 in amplitude and in phase (radians), because the native kernels need a positive value.
+This example uses different data conditioning and calibration assumptions from an analysis with external calibration products.
+
+### Use strain and PSD files
+
+Use Jim's standard `type = "file"` data to analyze your own files.
+
+```bash
+jim-run --init bbh.toml --profile aligned-file
+```
+
+```toml
+[data]
+type = "file"
+detectors = ["H1", "L1"]
+trigger_time = 1126259462.391
+strain_files = { H1 = "H1.hdf5", L1 = "L1.hdf5" }
+strain_channels = { H1 = "strain", L1 = "strain" }
+psd_files = { H1 = "H1_psd.txt", L1 = "L1_psd.txt" }
+calibration_files = { H1 = "H1_calibration.txt", L1 = "L1_calibration.txt" }
+calibration_correction = "template"
+f_min = 20.0
+f_max = 896.0
+```
+
+The strain, channel, PSD and ASD settings accept the same formats as in a [standard run](#type-file-load-from-local-files).
+Each strain file must hold exactly the segment to analyze, with the same start time and sampling for all detectors.
+Jim applies its default window to the strain, unless an NPZ file stores another one.
+The PSD must cover the band from `f_min` to `f_max` in $\mathrm{Hz}$.
+
+Set exactly one of these calibration options.
+
+| Setting | Meaning |
+| --- | --- |
+| `calibration = "identity"` | Treat the strain calibration as exact |
+| `calibration_files` | One uncertainty envelope for each detector |
+
+An envelope is a text file with seven columns: frequency, median amplitude, median phase, lower amplitude, lower phase, upper amplitude and upper phase.
+The bounds are one standard deviation from the median and phases are in radians.
+Set `calibration_correction` to `"data"` if the envelope corrects the data and to `"template"` if it corrects the waveform.
+There is no default because the wrong choice reverses the correction.
+The LIGO-Virgo-KAGRA analysis of GW150914 in GWTC-2.1 used `"template"`.
+Jim places ten nodes between `f_min` and `f_max`, as bilby does, and marginalizes over their values.
+
+### Use conditioned data
+
+The `conditioned` type reads strain that is already windowed and Fourier transformed.
+Use it to reproduce an analysis bin by bin.
+
+Choose the template for your source, then edit the file before running.
+The black hole template uses two detectors and IMRPhenomD.
+The neutron star template uses three detectors, fixed sky position and IMRPhenomD_NRTidalv2.
+
+```bash
+jim-run --init bbh.toml --profile aligned-bbh
+jim-run --init bns.toml --profile aligned-bns
+```
+
+Set `data.path` to an NPZ file, `data.start_time` to the actual GPS time of its first sample and `data.trigger_time` to the GPS trigger time.
+Both input and output paths in aligned configurations are relative to the TOML file.
+Use the Fourier transform relative to the segment start and multiply by the sample spacing.
+Supply a common band with exactly the following arrays, repeating the H1 entries for every site in `data.detectors`.
+
+| NPZ key | Contents |
+| --- | --- |
+| `grid` | Positive, uniform, increasing float64 frequencies in $\mathrm{Hz}$ |
+| `H1_strain` | Complex128 strain on the grid |
+| `H1_psd` | Positive float64 one-sided strain PSD on the grid, with optional positive infinity in a low-frequency prefix |
+| `H1_f` | Ten logarithmically spaced calibration frequencies in $\mathrm{Hz}$ |
+| `H1_mu_A`, `H1_sigma_A` | Ten fractional amplitude means, and standard deviations relative to the mean-corrected amplitude |
+| `H1_mu_phi`, `H1_sigma_phi` | Ten phase means and standard deviations in radians |
+
+All calibration standard deviations must be from $10^{-5}$ to $10^3$.
+
+For example, write the arrays from your conditioning code with NumPy.
+
+```python
+import numpy as np
+
+arrays = {"grid": frequencies}
+for name in detectors:
+    arrays[f"{name}_strain"] = strain[name]
+    arrays[f"{name}_psd"] = psd[name]
+    for key in ("f", "mu_A", "sigma_A", "mu_phi", "sigma_phi"):
+        arrays[f"{name}_{key}"] = calibration[name][key]
+np.savez("GW150914.npz", **arrays)
+```
+
+Run the input check on any machine.
+It opens the file and checks the network, grid, calibration arrays, PSD masks and timing.
+It does not compile a kernel or test GPU availability.
+
+```bash
+jim-run bbh.toml --check
+jim-run bbh.toml
+```
+
+Set `sampler.backend = "cuda"` on a machine with a CUDA-enabled JAX installation and NVCC.
+Both backends support two or three detectors.
+Select the JAX platform matching the backend if more than one is installed.
+See the [native kernel limits](likelihood.md#native-walk-and-stage-limits).
+
+### Reuse the native library
+
+For native CPU and CUDA runs on Linux and macOS, `jim-run` looks for a compatible compiled library before starting the analysis.
+Keep the compiler installed even for repeat runs.
+Jim uses it to check the build flags, target, toolchain and headers, including the generated ripple tables.
+Changes to those inputs trigger a new build.
+The cache stores only native code.
+Each invocation reads the current data and settings, runs inference and writes a new set of results.
+JAX compilation has a separate cache.
+
+By default, Jim uses `$XDG_CACHE_HOME/jimgw/native` or `~/.cache/jimgw/native` when `XDG_CACHE_HOME` is unset.
+Set `JIM_NATIVE_CACHE_DIR` to an absolute path to choose a different directory.
+Use a trusted location because Jim loads executable code from it.
+Jim creates a private directory if needed.
+An existing directory must belong to you and deny group and other access (mode `0700`).
+To bypass the cache for one run, use the following command.
+
+```bash
+JIM_NATIVE_CACHE_DIR=off jim-run bbh.toml
+```
+
+Check `native_cache` in `summary.json` or the run log.
+
+| Value | Meaning |
+| --- | --- |
+| `hit` | Jim verified and reused the library. |
+| `miss` | Jim built and saved a library because it found no valid match. |
+| `disabled` | Jim built the library with caching turned off or unsupported. |
+| `unavailable` | Jim built the library for this run because it could not safely check or save a cache entry. |
+
+Concurrent first runs can each compile a library.
+Jim publishes only complete entries.
+To free disk space, remove the `*.bin` files from Jim's native cache directory while no runs are using it.
+
+### Choose the prior and schedule
+
+The three aligned-spin profiles generate Lightning configurations with a dedicated prior and sampling schedule.
+Set detector-frame chirp mass limits `M_c` in solar masses, minimum mass ratio `q_min`, maximum spin magnitude `a_max`, distance limits `d_L` in $\mathrm{Mpc}$ and geocentric time offsets `t_c` in seconds from the trigger.
+The mass prior is uniform in component masses within the configured support.
+The distance density scales as the square of the luminosity distance.
+The tidal model also requires `ra` and `dec` in radians and the upper bound `lambda_max` on each tidal deformability.
+The black hole model samples the sky.
+The likelihood marginalizes over phase and calibration and uses a phase-only score when the local calibration expansion is invalid.
+
+Each of `sampler.pilot` and `sampler.final` takes `live`, `delete` and `steps`.
+The first two specify live points and replacements per batch, and the last sets the moves per replacement.
+Black hole runs use two pilots and tidal runs use one.
+The survivor count must be even and at least four.
+Choose `chunk_size` to divide both `delete` and `4 * live` in each stage.
+The templates use a stopping tolerance `dlogz = 0.1` and at most 1,000 batches per stage.
+
+### Choose the execution options
+
+The optional `[sampler.options]` table switches on faster execution paths.
+Every switch is a boolean and is off by default.
+Jim refuses an unsupported combination during `--check` or before sampling.
+
+| Option | Backend | Effect |
+| --- | --- | --- |
+| `final_edge_fit` | both | Fit the arrival time of the final stage from the phases of the likelihood pass. Requires IMRPhenomD and two detectors |
+| `final_lookahead` | CUDA | Score the candidates for two moves at once in the final stage. Requires `final_edge_fit` |
+| `correction_tables` | both | Reuse frequency powers during dense reweighting |
+| `fixed_prior_batch` | both | Evaluate the physical prior in one fixed shape |
+| `device_draws` | CUDA | Simulate the evidence uncertainty with random draws on the GPU |
+| `native_search` | CPU | Form the search templates with the native waveform |
+| `overlap_cpu_setup` | CPU | Prepare the prior and proposals during the search. Requires `fixed_prior_batch` |
+| `overlap_initial_compile` | CPU | Compile the initial draws during the search |
+| `shared_initial_shape` | CPU | Use one program for the initial draws of all stages |
+| `reuse_bin_geometry` | CPU | Keep the bin edges between stages |
+| `compiled_refit_delays` | CPU | Compute the detector delays of a refit in one program |
+| `fixed_export_batch` | CPU | Convert the samples to physical parameters in blocks of one shape. Excludes `final_edge_fit` |
+
+`final_edge_fit` changes the proposed arrival times, so the samples differ from a run without it.
+On CUDA it also calculates the parameters and the prior of each proposed point in single precision.
+A small margin at the prior bounds keeps every accepted point inside them.
+`final_lookahead` does not change the samples.
+`device_draws` changes the simulated evidence error only.
+The other switches can change results through rounding.
+
+For a black hole binary on two detectors and the CPU, use these settings.
+
+```toml
+[sampler.options]
+final_edge_fit = true
+correction_tables = true
+fixed_prior_batch = true
+native_search = true
+overlap_cpu_setup = true
+overlap_initial_compile = true
+shared_initial_shape = true
+reuse_bin_geometry = true
+compiled_refit_delays = true
+```
+
+For a neutron star binary on the CPU, replace `final_edge_fit` with `fixed_export_batch`.
+On CUDA, set `chunk_size = "all"` in `[sampler]` to evaluate each initial batch in one call, and use these settings.
+Leave out `final_edge_fit` and `final_lookahead` for a neutron star binary.
+
+```toml
+[sampler.options]
+final_edge_fit = true
+final_lookahead = true
+correction_tables = true
+fixed_prior_batch = true
+device_draws = true
+```
+
+### Read the result
+
+Choose a fresh `output.dir` for each run.
+Jim saves the input TOML, a `summary.json` with corrected natural log evidence relative to noise, its estimated uncertainty, ESS retention and timings, and a `posterior.npz` with distinct draws from the 5,000 dense correction picks.
+The sampling time sums the pilot and final executions.
+Analysis time includes setup, JAX compilation and correction.
+The separate `timing.native_build_s` field includes cache lookup, any native compilation and registration of the kernels.
+
+```python
+import numpy as np
+
+with np.load("output/GW150914/posterior.npz", allow_pickle=False) as posterior:
+    names = posterior["parameters"].tolist()
+    mass = posterior["points"][:, names.index("M_c")]
+    print(np.average(mass, weights=posterior["weights"]))
+```
+
+The corrected weights already include the multiplicities in `count`.
+Keep the weights when plotting or computing posterior statistics.
 
 ## Top-level fields
 
@@ -34,10 +379,14 @@ jim-run [CONFIG] [OPTIONS]
 
 Selects where strain and PSD data come from.
 The `type` field is required and determines which other fields are valid.
+Set `detectors` to a nonempty list of preset names in the order you want.
+File and injection data support multi-channel presets. For example, `["CE", "ET"]` expands to `CE`, `ET1`, `ET2` and `ET3` in that order.
+Use the expanded names for file keys. Each channel must occur only once.
 
 ### `type = "gwosc"` — fetch from GWOSC
 
-Fetches public LIGO/Virgo/KAGRA strain and PSD from the Gravitational-Wave Open Science Center.
+Fetches public strain from the Gravitational-Wave Open Science Center and estimates the PSD.
+Choose sites from the GWOSC list in `jim-run --lightning-options` that have data for your time interval.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -175,6 +524,9 @@ L1 = "O3-L1_asd.txt"
 ---
 
 ## `[waveform]`
+
+Copy the exact model name from `jim-run --lightning-options` for the backend you chose.
+Jim passes `f_ref` to the waveform constructor.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -339,8 +691,8 @@ All fields are optional; when omitted, defaults are chosen adaptively based on t
 
 ## `[sampler]`
 
-The `type` field selects the backend.
-Each backend has its own set of tuning parameters.
+The `type` field selects the sampler.
+For Lightning, [choose a profile](#choose-a-lightning-backend) before configuring the sampler.
 
 ### Sampler comparison
 
@@ -351,6 +703,22 @@ Each backend has its own set of tuning parameters.
 | `blackjax-nss` | Nested slice sampling | Yes |
 | `blackjax-swig` | Nested Slice within Gibbs with waveform caching | Yes |
 | `blackjax-ns-aw` | Nested sampling (acceptance-walk) | Yes |
+| `lightning` | Differential-evolution nested sampling with JAX or a staged native backend | Yes |
+
+### `type = "lightning"`
+
+The standard Jim configuration uses the following fields.
+The [native profiles](#fast-aligned-analyses) have a separate pilot and final schedule.
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `backend` | `"jax"` | Evaluate the standard Jim likelihood |
+| `n_live` | 512 | Number of live points |
+| `n_delete` | 128 | Points replaced per iteration. Leave an even number of survivors, at least four |
+| `steps` | 112 | Constrained proposals per replacement |
+| `chunk_size` | Full batch | Limit simultaneous likelihood evaluations. Must divide both `n_live` and `n_delete` |
+| `max_iter` | 1000 | Batch limit. Reaching it raises an error |
+| `dlogz` | 0.1 | Stop when the estimated remaining change in log evidence is at most this value |
 
 ### `type = "flowmc"`
 

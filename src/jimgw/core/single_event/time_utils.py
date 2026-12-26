@@ -12,7 +12,7 @@ See: https://github.com/google/jax-datetime/
 import functools
 
 import jax.numpy as jnp
-from jax import config, ensure_compile_time_eval
+from jax import config, ensure_compile_time_eval, jit
 from jaxtyping import Array, Bool, Int
 
 from jimgw.typing import FloatLike, FloatScalar, IntScalar
@@ -275,7 +275,20 @@ def greenwich_sidereal_time(
         float: The Greenwich sidereal time in radians.
     """
     # As XLALGreenwichSiderealTime in LAL's XLALSiderealTime.c.
-    julian_day = gps_to_julian_day(gps_time)
+    return _sidereal_angle(gps_time, gps_to_julian_day(gps_time), equation_of_equinoxes)
+
+
+_compiled_julian_day = jit(gps_to_julian_day)
+
+
+def fixed_greenwich_mean_sidereal_time(gps_time: float) -> FloatScalar:
+    """Prepare a concrete trigger angle, preserving the polynomial evaluation order."""
+    gps = float(gps_time)
+    day = float(_compiled_julian_day(gps))
+    return jnp.asarray(_sidereal_angle(gps, day, 0.0), dtype=jnp.float64)
+
+
+def _sidereal_angle(gps_time, julian_day, equation_of_equinoxes):
     t_hi = (julian_day - EPOCH_J2000_0_JD) / 36525.0
     t_lo = (gps_time % 1) / (36525.0 * 86400.0)
 

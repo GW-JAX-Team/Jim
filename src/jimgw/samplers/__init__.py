@@ -20,6 +20,7 @@ from jimgw.samplers.config import BlackJAXNSSConfig as BlackJAXNSSConfig
 from jimgw.samplers.config import BlackJAXSMCConfig as BlackJAXSMCConfig
 from jimgw.samplers.config import BlackJAXSwiGConfig as BlackJAXSwiGConfig
 from jimgw.samplers.config import FlowMCConfig as FlowMCConfig
+from jimgw.samplers.config import LightningConfig as LightningConfig
 from jimgw.samplers.config import SamplerConfig as SamplerConfig
 
 # A builder is a `Sampler` subclass or a factory function (as for SMC); each
@@ -62,7 +63,7 @@ def build_sampler(
         log_posterior_fn: Log-posterior callable ``(arr,) -> float``.
         periodic: Periodic-parameter spec already resolved to dimension
             indices by Jim.  For flowMC/NSS/SwiG/SMC this is a
-            ``dict[int, (lo, hi)]``; for NS AW it is a ``list[int]``.
+            ``dict[int, (lo, hi)]``; for Lightning and NS AW it is a ``list[int]``.
         **backend_kwargs: Backend-specific construction arguments. They are
             passed directly to the selected sampler builder.
 
@@ -106,3 +107,7 @@ register_sampler("blackjax-nss", lambda: BlackJAXNSSSampler)
 from jimgw.samplers.blackjax.ns.swig import BlackJAXSwiGSampler
 
 register_sampler("blackjax-swig", lambda: BlackJAXSwiGSampler)
+
+from jimgw.samplers.lightning import LightningSampler
+
+register_sampler("lightning", lambda: LightningSampler)

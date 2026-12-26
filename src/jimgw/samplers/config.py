@@ -651,9 +651,40 @@ class BlackJAXSMCConfig(BaseSamplerConfig[Literal["blackjax-smc"]], _CheckpointM
         return self.target_ess / self.n_particles
 
 
+class LightningConfig(BaseSamplerConfig[Literal["lightning"]]):
+    """Differential-evolution nested sampling of a JAX likelihood on the unit cube.
+
+    Each batch replaces n_delete of the n_live points using steps constrained
+    moves per replacement. chunk_size limits simultaneous likelihood calls.
+    """
+
+    type: Literal["lightning"] = "lightning"
+    backend: Literal["jax"] = "jax"
+    n_live: int = Field(default=512, strict=True, ge=6, lt=2**31)
+    n_delete: int = Field(default=128, strict=True, ge=1, lt=2**31)
+    steps: int = Field(default=112, strict=True, ge=1, lt=2**31)
+    dlogz: float = Field(default=0.1, strict=True, gt=0)
+    max_iter: int = Field(default=1000, strict=True, ge=2, lt=2**31)
+    chunk_size: int | None = Field(default=None, strict=True, ge=1)
+
+    @model_validator(mode="after")
+    def _check_batches(self) -> Self:
+        survivors = self.n_live - self.n_delete
+        if survivors < 4 or survivors % 2:
+            raise ValueError("n_live - n_delete must be even and at least four")
+        if self.n_delete * self.steps >= 2**31:
+            raise ValueError("n_delete * steps exceeds the acceptance counter limit")
+        if self.chunk_size and (
+            self.n_live % self.chunk_size or self.n_delete % self.chunk_size
+        ):
+            raise ValueError("chunk_size must divide n_live and n_delete")
+        return self
+
+
 SamplerConfig = Annotated[
     Union[
         FlowMCConfig,
+        LightningConfig,
         BlackJAXNSAWConfig,
         BlackJAXNSSConfig,
         BlackJAXSwiGConfig,

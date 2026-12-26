@@ -128,7 +128,16 @@ class Plan:
 
 
 def require_pipeline(
-    settings, walk, exact, *, binned, banded, full_phase, lookahead, fixed_export
+    settings,
+    walk,
+    exact,
+    *,
+    binned,
+    banded,
+    full_phase,
+    lookahead,
+    fixed_export,
+    paired=False,
 ):
     """Refuse an unsupported final route before search or model construction."""
     lib = fused.registered_library(walk) if isinstance(walk, str) else None
@@ -150,6 +159,7 @@ def require_pipeline(
         or other is None
         or lib._handle != other._handle
         or not walk.startswith(f"aligned_stage_{backend}_fast_")
+        or (paired and not hasattr(lib, "selected_stage_paired"))
         or not exact.startswith(f"aligned_exact_{backend}_")
         or not all(
             hasattr(lib, fn)
@@ -176,7 +186,7 @@ def _bind(chart, bounds, walk, grid, meta, exact):
         or walk.grid[-2, 3] != 0
         or walk.grid[-1, 1] != len(weights)
         or walk.config[39] != 0
-        or walk.candidates != 1
+        or walk.candidates not in (1, 3)
         or not walk.banded
     ):
         raise ValueError("Unsupported edge layout")
@@ -343,7 +353,9 @@ def _stage(
     trace = np.zeros((limit, k, 21), np.float32) if trace_walkers else None
     counts = np.zeros(limit, np.int32)
     state = np.zeros(5)
-    fn = fused.registered_library(walk.target).selected_stage
+    # Three candidates cover both outcomes of the first of two moves.
+    entry = "selected_stage" if walk.candidates == 1 else "selected_stage_paired"
+    fn = getattr(fused.registered_library(walk.target), entry)
     fp, dp, wp, ip = [
         np.ctypeslib.ndpointer(t, flags="C_CONTIGUOUS")
         for t in (np.float32, np.float64, np.uint32, np.int32)

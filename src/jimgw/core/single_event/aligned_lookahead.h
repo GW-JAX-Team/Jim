@@ -62,10 +62,13 @@ FAST_INLINE bool fast_pair_commit(Group& g, float cutoff, int w, int slot) {
   return true;
 }
 
+// Return the slot that the walker now stands on, or -1 if it did not move.
 template <class Group>
-FAST_INLINE void fast_pair_accept(Group& g, float cutoff, int w) {
+FAST_INLINE int fast_pair_accept(Group& g, float cutoff, int w) {
   const int first = 3 * w;
-  if (!g.has[first]) return;
+  if (!g.has[first]) return -1;
   const bool accepted = fast_pair_commit(g, cutoff, w, first);
-  fast_pair_commit(g, cutoff, w, first + (accepted ? 2 : 1));
+  const int second = first + (accepted ? 2 : 1);
+  if (fast_pair_commit(g, cutoff, w, second)) return second;
+  return accepted ? first : -1;
 }

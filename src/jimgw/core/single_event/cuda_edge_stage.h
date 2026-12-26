@@ -170,9 +170,9 @@ struct EdgeTables {
 
   cudaError_t bind(const double* config, const double* box, const float* grid, const float* data,
                    const float* sigma, const float* weights, const float* rd, const float* damp,
-                   int n, int rows, float clip) {
+                   int n, int rows, float clip, bool paired = false) {
     cfg = build_fast_config(config, box, n, grid + 12 * 64, 2);
-    if (!edge_plan<1>(cfg, rows, false, plan)) return cudaErrorInvalidConfiguration;
+    if (!edge_plan<1>(cfg, rows, paired, plan)) return cudaErrorInvalidConfiguration;
     // Neighbouring edges share a lane of the grid. The caller lists the weights by frequency.
     float packed[64] = {};
     for (int e = 0; e < n; ++e) packed[32 * (e % 2) + e / 2] = weights[e];
@@ -252,7 +252,8 @@ extern "C" int selected_initial(const double* config, const double* box, const f
   return status;
 }
 
-extern "C" int selected_stage(
+static int run_selected_stage(
+    bool paired,
     const double* config, const double* box, const float* grid, const float* data,
     const float* sigma, const float* weights, const float* rd, const float* damp,
     const float* start, const float* levels, const double* initial_time,
@@ -269,7 +270,7 @@ extern "C" int selected_stage(
   EdgePopulation p{};
   const auto run = [&]() -> cudaError_t {
 #define EDGE_TRY(expr) do { cudaError_t rc_ = (expr); if (rc_ != cudaSuccess) return rc_; } while (0)
-    EDGE_TRY(t.bind(config, box, grid, data, sigma, weights, rd, damp, n, k, 0.05f));
+    EDGE_TRY(t.bind(config, box, grid, data, sigma, weights, rd, damp, n, k, 0.05f, paired));
     EDGE_TRY(b.load(&w.initial, start, 10 * size_t(size)));
     EDGE_TRY(b.load(&w.levels, levels, size));
     EDGE_TRY(b.load(&w.words, words, 2));
@@ -312,4 +313,21 @@ extern "C" int selected_stage(
   if (!state[4]) edge_batches += uint64_t(state[0]);
   return 0;
 }
+
+#define EDGE_STAGE_ENTRY(name, paired)                                                           \
+  extern "C" int name(                                                                           \
+      const double* config, const double* box, const float* grid, const float* data,             \
+      const float* sigma, const float* weights, const float* rd, const float* damp,              \
+      const float* start, const float* levels, const double* initial_time,                       \
+      const uint32_t* words, const float* scales, int n, int qnm, int size, int k, int steps,    \
+      int limit, double tolerance, float* saved, double* times, float* trace, int32_t* counts,   \
+      double* state) {                                                                           \
+    return run_selected_stage(paired, config, box, grid, data, sigma, weights, rd, damp, start,  \
+                              levels, initial_time, words, scales, n, qnm, size, k, steps,       \
+                              limit, tolerance, saved, times, trace, counts, state);             \
+  }
+// The second form scores the next two moves of each walker together. Its chains are the same.
+EDGE_STAGE_ENTRY(selected_stage, false)
+EDGE_STAGE_ENTRY(selected_stage_paired, true)
+#undef EDGE_STAGE_ENTRY
 #endif

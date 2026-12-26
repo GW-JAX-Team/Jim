@@ -668,8 +668,9 @@ inline bool parallel_phase_supported(const FastConfigF32& cfg, int64_t fit) {
 template <int W, bool WINDOW_FORM, int EPL, int Sites, int C, bool Full, bool Parallel=false, int Edge=0>
 __global__ void __launch_bounds__(FastGroup<W, Sites, C>::kThreads)
     fast_constrained_walk(typename WalkPacket<Edge>::type walk, FastConfigF32 cfg) {
-  static_assert(Edge == 0 || (Edge <= 2 && Full && !Parallel && W == 5 && Sites == 2 && C == 1 &&
-                              EPL == 2 && !WINDOW_FORM));
+  // Only the traced form (2) is limited to one candidate per walker.
+  static_assert(Edge == 0 || (Edge <= 2 && Full && !Parallel && W == 5 && Sites == 2 &&
+                              (C == 1 || (C == 3 && Edge == 1)) && EPL == 2 && !WINDOW_FORM));
   extern __shared__ float4 shared_mem[];
   FastGroup<W, Sites, C>& g = *reinterpret_cast<FastGroup<W, Sites, C>*>(shared_mem);
   const size_t head_vec4 = (sizeof(FastGroup<W, Sites, C>) + 15) / 16;
@@ -1101,7 +1102,10 @@ __global__ void __launch_bounds__(FastGroup<W, Sites, C>::kThreads)
       // A walker can have candidates on opposite sides of a warp boundary.
       __syncthreads();
       if (walker_leader) {
-        fast_pair_accept(g, lstar, lw);
+        const int taken = fast_pair_accept(g, lstar, lw);
+        if constexpr (Edge != 0) {
+          if (taken >= 0) fitted->saved[lw] = fitted->time[taken];
+        }
         fast_pair_propose(g, int(walk.steps), llive, lw);
       }
     }
@@ -1146,9 +1150,18 @@ inline FastLaunch fast_plan(const FastConfigF32& cfg, int rows) {
 // The fit is private to the calibrated two-site black hole grid without a window.
 template <int Edge>
 inline bool edge_plan(const FastConfigF32& cfg, int rows, bool paired, FastLaunch& plan) {
-  if (paired || cfg.sites != 2 || cfg.tidal || cfg.use_window || cfg.epl != 2 ||
-      cfg.places != 64 || cfg.n_edges <= 32 || cfg.n_edges > 64)
+  if (cfg.sites != 2 || cfg.tidal || cfg.use_window || cfg.epl != 2 || cfg.places != 64 ||
+      cfg.n_edges <= 32 || cfg.n_edges > 64)
     return false;
+  if (paired) {
+    if constexpr (Edge == 1) {
+      plan = fast_plan<5, false, 2, 2, 3, true>(cfg, rows);
+      plan.fn = reinterpret_cast<void*>(fast_constrained_walk<5, false, 2, 2, 3, true, false, Edge>);
+      plan.bytes += unsigned(sizeof(EdgeGroup<15>));
+      return true;
+    }
+    return false;
+  }
   plan = fast_plan<5, false, 2, 2, 1, true>(cfg, rows);
   plan.fn = reinterpret_cast<void*>(fast_constrained_walk<5, false, 2, 2, 1, true, false, Edge>);
   plan.bytes += unsigned(sizeof(EdgeGroup<5>));

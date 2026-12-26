@@ -716,7 +716,8 @@ def run(
             binned=binned_reweight,
             banded=banded,
             full_phase=linear_free or final_phase_fit,
-            lookahead=speculative or final_lookahead,
+            lookahead=speculative,
+            paired=final_lookahead,
             fixed_export=fixed_export_batch,
         )
     setup_stages = type(cuda_setup) is str and cuda_setup == "stages"
@@ -1069,7 +1070,7 @@ def run(
     if final_lookahead:
         if (
             speculative
-            or not final_phase_fit
+            or not (final_phase_fit or final_edge_fit)
             or not banded
             or not isinstance(walk_kernel, str)
             or not walk_kernel.startswith("aligned_stage_cuda_fast_")

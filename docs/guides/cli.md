@@ -31,6 +31,7 @@ All four profiles select `type = "lightning"`.
 | --- | --- | --- | --- |
 | `lightning-precessing` | `jax` | Standard Jim likelihood, here IMRPhenomPv2 with open data | Equal-weight draws in `samples.npz` |
 | `aligned-gwosc` | `cpu` or `cuda` | IMRPhenomD with open data | Weighted rows in `posterior.npz` |
+| `aligned-file` | `cpu` or `cuda` | IMRPhenomD with local strain and PSD files | Weighted rows in `posterior.npz` |
 | `aligned-bbh` | `cpu` or `cuda` | IMRPhenomD with conditioned data | Weighted rows in `posterior.npz` |
 | `aligned-bns` | `cuda` for three detectors, `cpu` also available for two | IMRPhenomD_NRTidalv2 with conditioned data | Weighted rows in `posterior.npz` |
 
@@ -136,7 +137,51 @@ The template sets `calibration = "identity"` and treats the strain calibration a
 Jim does this with a calibration uncertainty of 1e-5 in amplitude and in phase (radians), because the native kernels need a positive value.
 This example uses different data conditioning and calibration assumptions from an analysis with external calibration products.
 
+### Use strain and PSD files
+
+Use Jim's standard `type = "file"` data to analyze your own files.
+
+```bash
+jim-run --init bbh.toml --profile aligned-file
+```
+
+```toml
+[data]
+type = "file"
+detectors = ["H1", "L1"]
+trigger_time = 1126259462.391
+strain_files = { H1 = "H1.hdf5", L1 = "L1.hdf5" }
+strain_channels = { H1 = "strain", L1 = "strain" }
+psd_files = { H1 = "H1_psd.txt", L1 = "L1_psd.txt" }
+calibration_files = { H1 = "H1_calibration.txt", L1 = "L1_calibration.txt" }
+calibration_correction = "template"
+f_min = 20.0
+f_max = 896.0
+```
+
+The strain, channel, PSD and ASD settings accept the same formats as in a [standard run](#type-file-load-from-local-files).
+Each strain file must hold exactly the segment to analyze, with the same start time and sampling for all detectors.
+Jim applies its default window to the strain, unless an NPZ file stores another one.
+The PSD must cover the band from `f_min` to `f_max` in $\mathrm{Hz}$.
+
+Set exactly one of these calibration options.
+
+| Setting | Meaning |
+| --- | --- |
+| `calibration = "identity"` | Treat the strain calibration as exact |
+| `calibration_files` | One uncertainty envelope for each detector |
+
+An envelope is a text file with seven columns: frequency, median amplitude, median phase, lower amplitude, lower phase, upper amplitude and upper phase.
+The bounds are one standard deviation from the median and phases are in radians.
+Set `calibration_correction` to `"data"` if the envelope corrects the data and to `"template"` if it corrects the waveform.
+There is no default because the wrong choice reverses the correction.
+The LIGO-Virgo-KAGRA analysis of GW150914 in GWTC-2.1 used `"template"`.
+Jim places ten nodes between `f_min` and `f_max`, as bilby does, and marginalizes over their values.
+
 ### Use conditioned data
+
+The `conditioned` type reads strain that is already windowed and Fourier transformed.
+Use it to reproduce an analysis bin by bin.
 
 Choose the template for your source, then edit the file before running.
 The black hole template uses two detectors and IMRPhenomD.

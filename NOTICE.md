@@ -4,6 +4,7 @@
 
 `src/jimgw/core/single_event/transform_utils.py` and `polarization.py` include code adapted from [bilby](https://github.com/bilby-dev/bilby).
 Copyright (c) 2018 Paul D. Lasky.
+`src/jimgw/cli/_calibration.py` follows its conversion of calibration envelopes to priors.
 
 `src/jimgw/core/single_event/transform_utils.py` and `time_utils.py` include code adapted from [bilby-cython](https://github.com/bilby-dev/bilby_cython).
 Copyright (c) 2022 Colm Talbot.

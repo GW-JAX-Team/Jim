@@ -21,6 +21,7 @@ For CUDA, install a GPU-enabled JAX build and make sure `nvcc` is on your path.
 | Profile for `--init` | Input | Model | Default backend |
 | --- | --- | --- | --- |
 | `aligned-gwosc` | GW150914 from GWOSC, H1 and L1 | IMRPhenomD | CPU |
+| `aligned-file` | Local strain, PSD and calibration files, H1 and L1 | IMRPhenomD | CPU |
 | `aligned-bbh` | Local GW150914 file, H1 and L1 | IMRPhenomD | CPU |
 | `aligned-bns` | Local GW170817 file, H1, L1 and V1 | IMRPhenomD_NRTidalv2, fixed sky | CUDA |
 
@@ -151,4 +152,5 @@ jim-run gw170817.toml --check
 jim-run gw170817.toml
 ```
 
-For a two-detector black hole analysis with your own data, start with `jim-run --init bbh.toml --profile aligned-bbh` and follow the same input checks.
+For a two-detector black hole analysis with your own [strain and PSD files](../guides/cli.md#use-strain-and-psd-files), start with `jim-run --init bbh.toml --profile aligned-file` and follow the same input checks.
+Use `--profile aligned-bbh` if your data are already conditioned.

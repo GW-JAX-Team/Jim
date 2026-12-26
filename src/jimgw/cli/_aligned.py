@@ -14,7 +14,13 @@ from zipfile import BadZipFile
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, model_validator
 
-from jimgw.cli._config import GWOSCDataConfig, LightningSamplerType
+from jimgw.cli._calibration import (
+    CALIBRATION_NODES,
+    CalibrationCorrection,
+    check_coverage,
+    read_envelope,
+)
+from jimgw.cli._config import FileDataConfig, GWOSCDataConfig, LightningSamplerType
 from jimgw.core.single_event.detector import native_detector_names
 
 logger = logging.getLogger(__name__)
@@ -40,6 +46,43 @@ class _OpenData(GWOSCDataConfig):
     f_min: float = Field(gt=0, strict=True)
     f_max: float = Field(gt=0, strict=True)
     calibration: Literal["identity"]
+
+
+class _FileData(FileDataConfig):
+    f_min: float = Field(gt=0, strict=True)
+    f_max: float = Field(gt=0, strict=True)
+    calibration: Literal["identity"] | None = None
+    calibration_files: dict[str, Path] | None = None
+    calibration_correction: CalibrationCorrection | None = None
+
+    @model_validator(mode="after")
+    def _check_calibration(self) -> "_FileData":
+        if (self.calibration is None) == (self.calibration_files is None):
+            raise ValueError(
+                'Set exactly one of data.calibration = "identity" and data.calibration_files'
+            )
+        if (self.calibration_files is None) != (self.calibration_correction is None):
+            raise ValueError(
+                'Set data.calibration_correction to "data" or "template" with data.calibration_files only'
+            )
+        if self.calibration_files is not None and set(self.calibration_files) != set(
+            self.detectors
+        ):
+            raise ValueError(
+                f"data.calibration_files must name exactly the detectors {self.detectors}"
+            )
+        return self
+
+    def resolve(self, base: Path) -> "_FileData":
+        """Return a copy with input paths relative to the configuration file."""
+        fields = ("strain_files", "psd_files", "asd_files", "calibration_files")
+        return self.model_copy(
+            update={
+                key: {d: base / path for d, path in files.items()}
+                for key in fields
+                if (files := getattr(self, key)) is not None
+            }
+        )
 
 
 NativeApproximant = Literal["IMRPhenomD", "IMRPhenomD_NRTidalv2"]
@@ -158,7 +201,7 @@ class AlignedConfig(_Section):
     """TOML settings for one aligned-spin analysis."""
 
     seed: int = Field(strict=True, ge=0, lt=2**32 - 2000)
-    data: Annotated[_Band | _OpenData, Field(discriminator="type")]
+    data: Annotated[_Band | _OpenData | _FileData, Field(discriminator="type")]
     waveform: _Waveform
     prior: _Prior
     sampler: _Sampler
@@ -211,16 +254,25 @@ class AlignedConfig(_Section):
                 raise ValueError(
                     "sampler.chunk_size must divide delete and 4 * live in both stages"
                 )
+        if isinstance(self.data, _OpenData | _FileData):
+            if self.data.f_min >= self.data.f_max:
+                raise ValueError("Require data.f_min < data.f_max")
+            if self.data.earth_rotation or self.data.finite_arm_length:
+                raise ValueError(
+                    "The native backends do not support earth_rotation or finite_arm_length"
+                )
         if isinstance(self.data, _OpenData):
-            if (
-                self.data.f_min >= self.data.f_max
-                or self.data.psd_duration < self.data.duration
-            ):
-                raise ValueError("Require f_min < f_max and psd_duration >= duration")
+            if self.data.psd_duration < self.data.duration:
+                raise ValueError("Require data.psd_duration >= data.duration")
             self.check_epoch(
                 self.data.duration - self.data.post_trigger_duration, self.data.duration
             )
         return self
+
+    @property
+    def identity_calibration(self) -> bool:
+        """Whether the strain calibration is treated as exact."""
+        return not isinstance(self.data, _Band) and self.data.calibration == "identity"
 
     def check_epoch(self, offset: float, duration: float) -> None:
         """Check that the requested time prior fits inside the data segment."""
@@ -249,28 +301,55 @@ def _load_band(path: Path, names: Sequence[str]):
         raise ValueError(f"Cannot read conditioned data from {path}: {exc}") from exc
 
 
-def _open_data(cfg: _OpenData):
-    from jimgw.cli._data import build_data
+def _identity_calibration(f_min: float, f_max: float) -> dict[str, np.ndarray]:
+    n = CALIBRATION_NODES
+    return {
+        "f": np.geomspace(f_min, f_max, n),
+        **{k: np.zeros(n) for k in ("mu_A", "mu_phi")},
+        **{k: np.full(n, _IDENTITY_WIDTH) for k in ("sigma_A", "sigma_phi")},
+    }
 
+
+def _standard_data(cfg: _OpenData | _FileData):
+    """Load data through Jim's standard readers and keep the analysis band."""
+    from jimgw.cli._data import build_data, read_psd
+
+    if isinstance(cfg, _FileData):
+        # Loading a detector extends its PSD at constant value beyond the file.
+        for name in cfg.detectors:
+            source = read_psd(cfg, name)
+            assert source is not None
+            check_coverage(
+                np.asarray(source.frequencies), cfg.f_min, cfg.f_max, f"{name} PSD"
+            )
     detectors = build_data(cfg, cfg.f_min, cfg.f_max)
-    start = detectors[0].data.start_time
-    f = np.asarray(detectors[0].data.frequencies)
+    start = float(detectors[0].data.start_time)
+    f = np.asarray(detectors[0].data.frequencies, dtype=float)
     if f[-1] < cfg.f_max:
         raise ValueError("data.f_max exceeds the available frequency range")
     mask = (f >= cfg.f_min) & (f <= cfg.f_max)
+    files = cfg.calibration_files if isinstance(cfg, _FileData) else None
     strain, psd, cal = {}, {}, {}
     for det in detectors:
+        name = det.name
         if det.data.start_time != start or not np.array_equal(f, det.data.frequencies):
-            raise ValueError(f"Inconsistent GWOSC epoch or frequencies for {det.name}")
-        strain[det.name] = np.asarray(det.data.fd)[mask]
-        psd[det.name] = np.asarray(det.psd.interpolate(det.data.frequencies).values)[
-            mask
-        ]
-        cal[det.name] = {
-            "f": np.geomspace(cfg.f_min, cfg.f_max, 10),
-            **{k: np.zeros(10) for k in ("mu_A", "mu_phi")},
-            **{k: np.full(10, _IDENTITY_WIDTH) for k in ("sigma_A", "sigma_phi")},
-        }
+            raise ValueError(f"Inconsistent start time or frequencies for {name}")
+        strain[name] = np.asarray(det.data.fd, dtype=complex)[mask]
+        psd[name] = np.asarray(
+            det.psd.interpolate(det.data.frequencies).values, dtype=float
+        )[mask]
+        if files is None:
+            cal[name] = _identity_calibration(cfg.f_min, cfg.f_max)
+        else:
+            assert isinstance(cfg, _FileData)
+            assert cfg.calibration_correction is not None
+            cal[name] = read_envelope(
+                files[name],
+                cfg.f_min,
+                cfg.f_max,
+                cfg.calibration_correction,
+                min_width=_IDENTITY_WIDTH,
+            )
     return start, f[mask], strain, psd, cal
 
 
@@ -283,7 +362,9 @@ def prepare(cfg: AlignedConfig, base: Path):
         start = data.start_time
         f, strain, psd, cal = _load_band(base / data.path, data.detectors)
     else:
-        start, f, strain, psd, cal = _open_data(data)
+        if isinstance(data, _FileData):
+            data = data.resolve(base)
+        start, f, strain, psd, cal = _standard_data(data)
     if (
         f.ndim != 1
         or len(f) < 2
@@ -429,7 +510,7 @@ def _write_results(
     ]
     summary = {
         "data_source": cfg.data.type,
-        "calibration": "identity" if isinstance(cfg.data, _OpenData) else "from file",
+        "calibration": "identity" if cfg.identity_calibration else "from file",
         "trigger_time": cfg.data.trigger_time,
         "device": device,
         "backend": cfg.sampler.backend,
@@ -489,7 +570,7 @@ def run_aligned(cfg: AlignedConfig, config: Path, *, check: bool) -> str:
 
     jax.config.update("jax_enable_x64", True)
     logger.info("%s", label)
-    if not check and isinstance(cfg.data, _OpenData):
+    if not check and cfg.identity_calibration:
         logger.info("Using identity calibration without calibration uncertainty")
     band = prepare(cfg, base)
     if check:

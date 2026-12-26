@@ -89,7 +89,7 @@ def _load_gwosc(ifos: list[GroundBased2G], cfg: GWOSCDataConfig) -> None:
         ifo.set_psd(psd_data.to_psd(nperseg=nperseg))
 
 
-def _read_psd(
+def read_psd(
     cfg: InjectionDataConfig | FileDataConfig, detector: str
 ) -> Optional[PowerSpectrum]:
     """Load the PSD or ASD configured for *detector*, or None if no file is set."""
@@ -120,7 +120,7 @@ def _load_injection(
     for ifo in ifos:
         # The PSD is set once, here.  The injected noise is drawn from it and the
         # likelihood reads it back, so both always use the same PSD.
-        psd = _read_psd(cfg, ifo.name)
+        psd = read_psd(cfg, ifo.name)
         if psd is None:
             ifo.load_and_set_psd()
         else:
@@ -161,6 +161,6 @@ def _load_files(ifos: list[GroundBased2G], cfg: FileDataConfig) -> None:
         strain.trigger_time = cfg.trigger_time
         ifo.set_data(strain)
 
-        psd = _read_psd(cfg, ifo.name)
+        psd = read_psd(cfg, ifo.name)
         assert psd is not None  # FileDataConfig requires psd_files or asd_files
         ifo.set_psd(psd)

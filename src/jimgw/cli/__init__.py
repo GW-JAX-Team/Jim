@@ -92,6 +92,7 @@ def run(
                 "aligned-bbh",
                 "aligned-bns",
                 "aligned-gwosc",
+                "aligned-file",
             ]
         ],
         typer.Option(

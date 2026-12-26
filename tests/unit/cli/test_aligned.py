@@ -32,7 +32,9 @@ def band(settings):
     return arrays
 
 
-@pytest.mark.parametrize("profile", ["aligned-bbh", "aligned-bns", "aligned-gwosc"])
+@pytest.mark.parametrize(
+    "profile", ["aligned-bbh", "aligned-bns", "aligned-gwosc", "aligned-file"]
+)
 def test_lightning_templates(tmp_path, profile):
     _, raw = template(tmp_path, profile)
     assert raw["sampler"]["type"] == "lightning"

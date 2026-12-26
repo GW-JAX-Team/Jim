@@ -70,11 +70,13 @@ def _configuration(chart, *, reuse_response=False):
         weights = base.response.weights
     else:
         detectors, gmst, weights, _ = proposals.response_data(model)
+    # Iterating over a device array fetches one element at a time. Copy whole arrays.
+    weights = np.asarray(weights)
     settings = model.settings
     tidal = settings["lambda_max"] is not None
     sky = settings["truth"] if tidal else {"ra": 0.0, "dec": 0.0}
     cfg = [
-        *model.bounds.ravel(),
+        *np.asarray(model.bounds).ravel(),
         likelihood.prior_normalization(settings),
         base.minimum_scale,
         float(tidal),
@@ -89,7 +91,7 @@ def _configuration(chart, *, reuse_response=False):
             raise ValueError(
                 "Native geometry requires joint sky and arrival coordinates"
             )
-        cfg.extend([*geom.frame.ravel(), *geom.light])
+        cfg.extend([*np.asarray(geom.frame).ravel(), *np.asarray(geom.light)])
     else:
         cfg.extend([0.0] * 12)
     shift = base.shift
@@ -102,7 +104,7 @@ def _configuration(chart, *, reuse_response=False):
         cfg.extend(
             [weight, *np.asarray(det.tensor).ravel(), *(np.asarray(det.vertex) / C_SI)]
         )
-    return jnp.asarray(cfg, dtype=jnp.float64)
+    return jnp.asarray(np.array(jax.device_get(cfg), dtype=np.float64))
 
 
 def transform(chart, kernels, *, with_beams=False):

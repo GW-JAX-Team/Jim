@@ -248,6 +248,7 @@ Jim refuses an unsupported combination during `--check` or before sampling.
 | Option | Backend | Effect |
 | --- | --- | --- |
 | `final_edge_fit` | both | Fit the arrival time of the final stage from the phases of the likelihood pass. Requires IMRPhenomD and two detectors |
+| `final_lookahead` | CUDA | Score the candidates for two moves at once in the final stage. Requires `final_edge_fit` |
 | `correction_tables` | both | Reuse frequency powers during dense reweighting |
 | `fixed_prior_batch` | both | Evaluate the physical prior in one fixed shape |
 | `device_draws` | CUDA | Simulate the evidence uncertainty with random draws on the GPU |
@@ -260,6 +261,7 @@ Jim refuses an unsupported combination during `--check` or before sampling.
 | `fixed_export_batch` | CPU | Convert the samples to physical parameters in blocks of one shape. Excludes `final_edge_fit` |
 
 `final_edge_fit` changes the proposed arrival times, so the samples differ from a run without it.
+`final_lookahead` does not change the samples.
 `device_draws` changes the simulated evidence error only.
 The other switches can change results through rounding.
 
@@ -280,11 +282,12 @@ compiled_refit_delays = true
 
 For a neutron star binary on the CPU, replace `final_edge_fit` with `fixed_export_batch`.
 On CUDA, set `chunk_size = "all"` in `[sampler]` to evaluate each initial batch in one call, and use these settings.
-Leave out `final_edge_fit` for a neutron star binary.
+Leave out `final_edge_fit` and `final_lookahead` for a neutron star binary.
 
 ```toml
 [sampler.options]
 final_edge_fit = true
+final_lookahead = true
 correction_tables = true
 fixed_prior_batch = true
 device_draws = true

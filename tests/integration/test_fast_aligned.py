@@ -574,7 +574,7 @@ def test_aligned_cli_posterior(tmp_path, sampler_type, tidal, optimized, monkeyp
     if optimized and not tidal:
         options |= {"final_edge_fit"}
     if optimized and BACKEND == "cuda":
-        options |= {"device_draws"}
+        options |= {"device_draws"} | (set() if tidal else {"final_lookahead"})
     elif optimized:
         options |= {
             "native_search",

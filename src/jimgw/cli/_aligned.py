@@ -98,8 +98,12 @@ _CPU_OPTIONS = (
 )
 
 
+_CUDA_OPTIONS = ("device_draws", "final_lookahead")
+
+
 class _Options(_Section):
     final_edge_fit: bool = Field(default=False, strict=True)
+    final_lookahead: bool = Field(default=False, strict=True)
     correction_tables: bool = Field(default=False, strict=True)
     fixed_prior_batch: bool = Field(default=False, strict=True)
     device_draws: bool = Field(default=False, strict=True)
@@ -117,11 +121,13 @@ class _Options(_Section):
             raise ValueError("overlap_cpu_setup requires fixed_prior_batch = true")
         if self.fixed_export_batch and self.final_edge_fit:
             raise ValueError("fixed_export_batch excludes final_edge_fit")
+        if self.final_lookahead and not self.final_edge_fit:
+            raise ValueError("final_lookahead requires final_edge_fit = true")
         return self
 
     def check_backend(self, backend: NativeBackend) -> None:
         """Refuse switches that the selected backend does not implement."""
-        names = _CPU_OPTIONS if backend == "cuda" else ("device_draws",)
+        names = _CPU_OPTIONS if backend == "cuda" else _CUDA_OPTIONS
         wrong = [name for name in names if getattr(self, name)]
         if wrong:
             raise ValueError(

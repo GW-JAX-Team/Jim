@@ -620,9 +620,10 @@ def run(
     the two-site CPU likelihood phases. It requires the edge-stage build.
     The two pilots retain chirp timing. The mixed-precision phase fit can
     change the trajectory. The dense scorer is unchanged.
-    Set final_lookahead=True with final_phase_fit=True for two-move proposals
-    only during the fitted final stage. This requires the parallel paired
-    CUDA stage, two detectors, banded IMRPhenomD and speculative=False.
+    Set final_lookahead=True with final_phase_fit=True or final_edge_fit=True
+    for two-move proposals only during the fitted final stage. This requires
+    the CUDA stage, two detectors, banded IMRPhenomD and speculative=False.
+    With final_edge_fit=True the samples do not change.
     With reuse_refit_batch=True, a caller-owned refit_executor can
     compile the dense likelihood during search and the first pilot.
     Tracing and lowering stay on this thread. Use a separate pool
@@ -1077,7 +1078,7 @@ def run(
             or not _fixed_prior_stage(walk_kernel)
         ):
             raise ValueError(
-                "final_lookahead requires a banded CUDA final phase fit only"
+                "final_lookahead requires a banded CUDA final phase or edge fit only"
             )
         native._check_paired_walk(walk_kernel, settings, full=True)
         lib = fused.registered_library(walk_kernel)

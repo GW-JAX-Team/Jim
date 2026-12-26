@@ -81,6 +81,11 @@ CUDA = {"correction_tables": True, "fixed_prior_batch": True, "device_draws": Tr
 SETUPS = [
     ("aligned-bbh", "cpu", {**CPU, "final_edge_fit": True}),
     ("aligned-bbh", "cuda", {**CUDA, "final_edge_fit": True}),
+    (
+        "aligned-bbh",
+        "cuda",
+        {**CUDA, "final_edge_fit": True, "final_lookahead": True},
+    ),
     ("aligned-bns", "cpu", {**CPU, "fixed_export_batch": True}),
     ("aligned-bns", "cuda", CUDA),
 ]
@@ -171,6 +176,13 @@ def test_options_default_off(tmp_path):
             "cpu",
             {"fixed_export_batch": True, "final_edge_fit": True},
             "fixed_export_batch",
+        ),
+        ("aligned-bbh", "cuda", {"final_lookahead": True}, "final_edge_fit"),
+        (
+            "aligned-bbh",
+            "cpu",
+            {"final_edge_fit": True, "final_lookahead": True},
+            "final_lookahead",
         ),
         ("aligned-bbh", "cpu", {"typo": True}, "typo"),
         ("aligned-bbh", "cpu", {"native_search": 1}, "native_search"),

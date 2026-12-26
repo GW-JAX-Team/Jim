@@ -264,7 +264,7 @@ template <> struct WalkPacket<0> { using type = Walk; };
 // Shared state of the fit, placed after the ordinary group and its scratch.
 template <int Slots>
 struct EdgeGroup {
-  double c[Slots][11], x[Slots][11], span[Slots];
+  double x[Slots][11];
   double time[Slots], saved[Slots];
 };
 
@@ -779,11 +779,7 @@ __global__ void __launch_bounds__(FastGroup<W, Sites, C>::kThreads)
             const double span = chart_intrinsic(c, walk.config, x);
             chart_response(c, walk.config, walk.sites, x, span, true, false);
             g.pt[lane].inside = density_finite(x[10]);
-            for (int i = 0; i < 11; ++i) {
-              fitted->c[lane][i] = c[i];
-              fitted->x[lane][i] = x[i];
-            }
-            fitted->span[lane] = span;
+            for (int i = 0; i < 11; ++i) fitted->x[lane][i] = x[i];
           }
         } else if (!Parallel && warp == 2) {
           // Failures belong to candidate slots, not walkers. Only a
@@ -879,10 +875,10 @@ __global__ void __launch_bounds__(FastGroup<W, Sites, C>::kThreads)
                 pt.inside = -1;
               } else {
                 const float shift = fmaxf(-walk.clip, fminf(walk.clip, sum / kFastTwoPi));
-                double* c1 = fitted->c[slot];
+                // The shift moves only the time. The rest of the chart was tested in stage 1.
                 double* x1 = fitted->x[slot];
-                c1[10] = shift;
-                chart_response(c1, walk.config, walk.sites, x1, fitted->span[slot], false, false);
+                x1[7] += shift;
+                if (!(x1[7] > walk.config[14] && x1[7] < walk.config[15])) x1[10] = -INFINITY;
                 fitted->time[slot] = x1[7];
                 pt.inside = density_finite(x1[10]);
                 pt.log_prior = float(x1[10]);

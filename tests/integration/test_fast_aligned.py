@@ -709,6 +709,84 @@ def test_fast_coordinates_across_events(tidal):
         np.testing.assert_allclose(prior, priors[i], rtol=1e-13, atol=1e-14)
 
 
+def test_single_precision_chart(tmp_path):
+    """The single-precision chart accepts no point that the double chart rejects."""
+    settings, f, data, psd, truth = _detector_band()
+    model = likelihood.from_band(settings, f, data, psd, fixed_geometry=True)
+    chart, bounds = coordinates.detector_chart(
+        *proposals.sampling_chart(model, truth[0])
+    )
+    config = np.asarray(native._configuration(chart))
+    source = tmp_path / "chart.cpp"
+    source.write_text("""
+#include <cmath>
+#include <cstdint>
+using namespace std;
+#define LOCAL inline
+#include "aligned_chart.h"
+extern "C" void charts(const double* cfg, const double* c, const float* cf,
+                       int64_t rows, double* x, float* xf) {
+  const float gmst = float(fmod(cfg[25], 6.28318530717958647693));
+  for (int64_t i = 0; i < rows; ++i, c += 11, cf += 11, x += 11, xf += 11) {
+    const double span = chart_intrinsic(c, cfg, x);
+    chart_response(c, cfg, 2, x, span, true, false);
+    const float narrow = chart_intrinsic(cf, cfg, xf);
+    chart_response(cf, cfg, 2, xf, narrow, gmst, true, false);
+  }
+}
+""")
+    library = tmp_path / "chart.so"
+    include = Path(fused.__file__).parent
+    subprocess.run(
+        ["c++", "-O2", "-std=c++17", "-shared", "-fPIC", f"-I{include}"]
+        + [str(source), "-o", str(library)],
+        check=True,
+    )
+    charts = ctypes.CDLL(str(library)).charts
+
+    low, high = np.asarray(bounds).T
+    width = high - low
+
+    def evaluate(u):
+        # Form both sets of coordinates from the same single-precision proposal.
+        u = u.astype(np.float32)
+        wide = np.pad(low + width * u.astype(np.float64), ((0, 0), (0, 1)))
+        c = low.astype(np.float32) + width.astype(np.float32) * u
+        c = np.pad(c, ((0, 0), (0, 1)))
+        x, xf = np.zeros_like(wide), np.zeros_like(c)
+        charts(
+            config.ctypes.data_as(ctypes.c_void_p),
+            wide.ctypes.data_as(ctypes.c_void_p),
+            c.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int64(len(u)),
+            x.ctypes.data_as(ctypes.c_void_p),
+            xf.ctypes.data_as(ctypes.c_void_p),
+        )
+        return x, xf
+
+    rng = np.random.default_rng(3)
+    u = rng.uniform(size=(200_000, 10))
+    x, xf = evaluate(u)
+    inside, accepted = np.isfinite(x[:, 10]), np.isfinite(xf[:, 10])
+    assert inside.sum() > 10_000
+    assert not np.any(accepted & ~inside)
+    # The margin may lose only points next to a bound.
+    assert np.mean(inside & ~accepted) < 1e-3
+    both = inside & accepted
+    np.testing.assert_allclose(xf[both, 4], x[both, 4], rtol=1e-5, atol=0.0)
+    np.testing.assert_allclose(xf[both, 10], x[both, 10], rtol=0.0, atol=0.02)
+
+    # Random points rarely test the bounds, so place the distance next to each of them.
+    for bound in settings["bounds"]["d_L"]:
+        near = u.copy()
+        target = bound * (1 + rng.uniform(-1e-6, 1e-6, len(u)))
+        c = (low[4] + width[4] * u[:, 4]) * target / x[:, 4]
+        near[:, 4] = (c - low[4]) / width[4]
+        y, yf = evaluate(near[inside])
+        assert np.any(np.isfinite(y[:, 10])) and np.any(np.isneginf(y[:, 10]))
+        assert not np.any(np.isfinite(yf[:, 10]) & np.isneginf(y[:, 10]))
+
+
 @pytest.mark.parametrize("tidal", [False, True])
 def test_fast_repeat(fast_lib, tidal):
     """Reuse the library, rebuild every model and check the whole second call."""

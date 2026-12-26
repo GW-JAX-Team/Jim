@@ -262,6 +262,8 @@ Jim refuses an unsupported combination during `--check` or before sampling.
 | `fixed_export_batch` | CPU | Convert the samples to physical parameters in blocks of one shape. Excludes `final_edge_fit` |
 
 `final_edge_fit` changes the proposed arrival times, so the samples differ from a run without it.
+On CUDA it also calculates the parameters and the prior of each proposed point in single precision.
+A small margin at the prior bounds keeps every accepted point inside them.
 `final_lookahead` does not change the samples.
 `device_draws` changes the simulated evidence error only.
 The other switches can change results through rounding.

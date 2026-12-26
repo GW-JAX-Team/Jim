@@ -1,14 +1,7 @@
 // Included by fused.cc for both CPU and CUDA. All workspaces belong to XLA.
 #pragma once
+#include "aligned_chart.h"
 namespace {
-LOCAL bool density_finite(double x) {
-#ifdef __CUDACC__
-  return isfinite(x);
-#else
-  return std::isfinite(x);
-#endif
-}
-
 // log I0(r), gradient and symmetric Hessian in Cartesian coordinates.
 // Below 40 sum the positive I0 series and its radial derivative. Above
 // 40 use the asymptotic expansion and differentiate the same series.
@@ -266,104 +259,6 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(aligned_calibration, calibration_call,
     BINDING.Arg<Rows>().Arg<Rows>().Ret<Rows>().Ret<Rows>());
 
 namespace {
-// The proposal uses the trigger angle. The projected waveform uses the
-// physical arrival epoch and returns a complex beam and delay for each site.
-LOCAL double network_response(const double* x, const double* cfg, int64_t sites,
-                              double ra, double dec, double gmst, double* out) {
-  constexpr double pi=3.14159265358979323846;
-  const double phi=ra-fmod(gmst,2*pi), theta=pi/2-dec;
-  const double u[]={cos(phi)*cos(theta),cos(theta)*sin(phi),-sin(theta)};
-  const double v[]={-sin(phi),cos(phi),0};
-  double m[3], n[3];
-  for (int i=0;i<3;++i) {
-    m[i]=-u[i]*sin(x[6])-v[i]*cos(x[6]);
-    n[i]=-u[i]*cos(x[6])+v[i]*sin(x[6]);
-  }
-  const double ci=cos(x[5]);
-  double response=0;
-  for (int64_t site=0;site<sites;++site) {
-    const double* det=cfg+44+site*13;
-    double plus=0,cross=0;
-    for (int i=0;i<3;++i) for (int j=0;j<3;++j) {
-      const double a=det[1+i*3+j];
-      plus+=a*(m[i]*m[j]-n[i]*n[j]);
-      cross+=a*(m[i]*n[j]+n[i]*m[j]);
-    }
-    plus*=(1+ci*ci)/2; cross*=ci;
-    if (out) {
-      out[3*site]=plus;
-      out[3*site+1]=-cross;
-      const double travel=det[10]*sin(theta)*cos(phi)+det[11]*sin(theta)*sin(phi)+det[12]*cos(theta);
-      out[3*site+2]=cfg[42]+x[7]-travel;
-    }
-    response+=det[0]*(plus*plus+cross*cross);
-  }
-  return response;
-}
-
-// Configuration layout is shared with aligned/native.py::_configuration.
-LOCAL double chart_intrinsic(const double* c,const double* cfg,double* x) {
-  const double cap=cfg[5];
-  x[0]=c[0];
-  const double q=exp(c[1]), total=c[2]*(1+q);
-  const double low=fmax(-cap,(total-cap)/q), span=fmin(cap,(total+cap)/q)-low;
-  x[1]=q;
-  x[3]=low+span*c[3];
-  x[2]=total-q*x[3];
-  return span;
-}
-
-// Also used by the independent detector warp of the fast scorer.
-LOCAL double chart_sky_time(const double* c,const double* cfg,double* x) {
-  constexpr double pi=3.14159265358979323846;
-  const double gmst=cfg[25];
-  const bool rotated=cfg[26]!=0;
-  for (int i=5;i<10;++i) x[i]=c[i];
-  double extra=0;
-  if (rotated) {
-    const double s=sin(c[8]), u=s*cos(c[9]), v=s*sin(c[9]), w=cos(c[8]);
-    double n[3];
-    for (int i=0;i<3;++i) {
-      const double* r=cfg+27+3*i;
-      n[i]=r[0]*u+r[1]*v+r[2]*w;
-      x[7]+=cfg[36+i]*n[i];
-    }
-    const double r=hypot(n[0],n[1]);
-    x[8]=fmod(atan2(n[1],n[0])+gmst,2*pi);
-    if (x[8]<0) x[8]+=2*pi;
-    x[9]=atan2(n[2],r);
-    extra=c[8]>0 && c[8]<pi && c[9]>=0 && c[9]<2*pi && r>0 ?
-          log(s)-log(r) : -INFINITY;
-  }
-  const double delay=cfg[39]*(pow(c[0],-5./3.)-cfg[40]);
-  x[7]+=fmin(cfg[41],fmax(-cfg[41],delay))+c[10];
-  return extra;
-}
-
-LOCAL void chart_response(const double* c,const double* cfg,int64_t sites,double* x,
-                          double span,bool defer_time,bool project=true) {
-  const double cap=cfg[5], gmst=cfg[25], q=x[1];
-  const bool tidal=cfg[22]!=0;
-  const double extra=chart_sky_time(c,cfg,x);
-  const double ra=tidal ? cfg[23] : x[8], dec=tidal ? cfg[24] : x[9];
-  const double response=network_response(x,cfg,sites,ra,dec,gmst,nullptr);
-  const double scale=fmax(pow(x[0],5./6.)*sqrt(response),cfg[21]);
-  x[4]=c[4]*scale;
-  if (project) network_response(x,cfg,sites,ra,dec,gmst+cfg[43]*x[7],x+11);
-  const double logdet=c[1]+log((1+q)*span)+log(scale)+extra;
-  x[10]=-INFINITY;
-  if (!(c[1]<0 && c[3]>0 && c[3]<1 && c[4]>0 && density_finite(logdet))) return;
-  for (int i=0;i<10;++i) {
-    // The full phase fit can move only physical time back into support.
-    if (defer_time && i==7) continue;
-    if (!(x[i]>cfg[2*i] && x[i]<cfg[2*i+1])) return;
-  }
-  double prior=log(x[0])+.4*log1p(q)-1.2*log(q)+2*log(x[4])+log(sin(x[5]))-cfg[20];
-  for (int i=2;i<=3;++i) prior+=log(log(cap/fmax(fabs(x[i]),1e-300))/(2*cap));
-  if (!tidal) prior+=log(cos(x[9]));
-  x[10]=prior+logdet;
-}
-
 LOCAL void chart_row(const double* c,const double* cfg,int64_t sites,double* x,
                      bool defer_time=false) {
   const double span=chart_intrinsic(c,cfg,x);

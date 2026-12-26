@@ -617,7 +617,8 @@ def run(
     Register with stage=True to include live-set evolution and stopping.
     Use final_phase_fit=True for chirp-only pilots and a full-phase final walk.
     Alternatively, final_edge_fit=True fits the final time directly from
-    the two-site CPU likelihood phases. It requires the edge-stage build.
+    the two-site likelihood phases. The CPU requires the edge-stage build.
+    CUDA evaluates the chart of each proposed point in single precision.
     The two pilots retain chirp timing. The mixed-precision phase fit can
     change the trajectory. The dense scorer is unchanged.
     Set final_lookahead=True with final_phase_fit=True or final_edge_fit=True

@@ -118,8 +118,10 @@ FAST_INLINE float fast_i1_over_i0(float x) {
 
 // Keep the narrow mass interval, angular cuts, Jacobian and spin prior
 // in the same precision as posterior export. Only round after transformation.
-LOCAL void fast_coordinates(const Walk& w,const float* u,double* c) {
-  for (int i=0;i<10;++i) c[i]=w.box[i]+w.box[10+i]*double(u[i]);
+// The final CUDA stage with fitted times is the exception and uses float.
+template<typename Real>
+LOCAL void fast_coordinates(const Walk& w,const float* u,Real* c) {
+  for (int i=0;i<10;++i) c[i]=Real(w.box[i])+Real(w.box[10+i])*Real(u[i]);
   c[10]=0;
 }
 
@@ -774,10 +776,11 @@ __global__ void __launch_bounds__(FastGroup<W, Sites, C>::kThreads)
         if constexpr (Edge != 0) {
           // Test everything except the time cut, which needs the shift.
           if (warp == 2) {
-            double c[11], x[11];
+            // Single precision is enough here, because the dense reweighting uses double.
+            float c[11], x[11];
             fast_coordinates(walk, u, c);
-            const double span = chart_intrinsic(c, walk.config, x);
-            chart_response(c, walk.config, walk.sites, x, span, true, false);
+            const float span = chart_intrinsic(c, walk.config, x);
+            chart_response(c, walk.config, walk.sites, x, span, cfg.gmst, true, false);
             g.pt[lane].inside = density_finite(x[10]);
             for (int i = 0; i < 11; ++i) fitted->x[lane][i] = x[i];
           }

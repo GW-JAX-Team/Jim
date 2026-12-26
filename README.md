@@ -60,8 +60,7 @@ Run `jim-run --lightning-options` to see which waveforms and detector presets yo
 Try `jim-run --init precessing.toml --profile lightning-precessing` and follow the [Lightning guide](docs/guides/cli.md#choose-a-lightning-backend).
 
 For IMRPhenomD and IMRPhenomD_NRTidalv2, Lightning also offers a staged native pipeline with pilot runs and dense reweighting.
-The fast CUDA walk supports networks of two or three detectors.
-The fast CPU walk supports two detectors.
+The fast CPU and CUDA walks support networks of two or three detectors.
 The optional native backend combines waveform evaluation, detector projection and likelihood evaluation with the sampling loop on CPU or CUDA.
 The standard Jim likelihood remains available.
 Use `jim-run --init gw150914.toml --profile aligned-gwosc` to create an open-data example with `type = "lightning"` in the `[sampler]` section.

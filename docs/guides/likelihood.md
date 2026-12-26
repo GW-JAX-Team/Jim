@@ -414,8 +414,7 @@ weight integration and posterior correction remain outside the graph.
 The fast build uses single precision for the binned waveform and double precision for prior support, dense refits and posterior reweighting.
 The final CUDA stage with `final_edge_fit` also tests the prior support in single precision, with a small margin at the bounds.
 Use ten calibration nodes per detector, banded calibration and a chirp time shift.
-The fast CPU build requires two detectors.
-The fast CUDA build selects a two- or three-detector kernel from the packed network.
+The fast CPU and CUDA builds select a two- or three-detector kernel from the packed network.
 Use the same library for all handlers.
 The following example assumes conditioned data for an aligned binary black hole and uses the joint detector coordinates.
 For the tidal model, set `detector_frame=False`.

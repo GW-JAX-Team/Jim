@@ -133,6 +133,7 @@ This example uses H1 and L1 on the CPU and needs a C++ compiler, with OpenMP on 
 The check validates the settings offline.
 The run downloads GWOSC strain and estimates the noise spectra using the preceding data.
 The template sets `calibration = "identity"` and treats the strain calibration as exact.
+Jim does this with a calibration uncertainty of 1e-5 in amplitude and in phase (radians), because the native kernels need a positive value.
 This example uses different data conditioning and calibration assumptions from an analysis with external calibration products.
 
 ### Use conditioned data

@@ -20,6 +20,10 @@ from jimgw.core.single_event.detector import native_detector_names
 logger = logging.getLogger(__name__)
 
 
+# The native walk needs positive calibration widths. This one has no visible effect.
+_IDENTITY_WIDTH = 1e-5
+
+
 class _Section(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -264,7 +268,8 @@ def _open_data(cfg: _OpenData):
         ]
         cal[det.name] = {
             "f": np.geomspace(cfg.f_min, cfg.f_max, 10),
-            **{k: np.zeros(10) for k in ("mu_A", "mu_phi", "sigma_A", "sigma_phi")},
+            **{k: np.zeros(10) for k in ("mu_A", "mu_phi")},
+            **{k: np.full(10, _IDENTITY_WIDTH) for k in ("sigma_A", "sigma_phi")},
         }
     return start, f[mask], strain, psd, cal
 

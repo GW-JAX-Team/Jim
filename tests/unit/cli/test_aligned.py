@@ -239,6 +239,8 @@ def test_standard_template(tmp_path):
 
 def test_open_data_band(tmp_path, monkeypatch):
     from jimgw.cli._aligned import AlignedConfig, prepare
+    from jimgw.core.single_event.aligned.likelihood import from_band
+    from jimgw.core.single_event.aligned.local_spline import fast_prior
     from jimgw.core.single_event.data import Data
 
     _, raw = template(tmp_path, "aligned-gwosc")
@@ -264,8 +266,11 @@ def test_open_data_band(tmp_path, monkeypatch):
     assert s["df"] == 0.25
     assert (f[0], f[-1]) == (20.0, 896.0)
     for d in ("H1", "L1"):
-        assert not np.any(s["calibration"][d]["sigma_A"])
+        assert not np.any(s["calibration"][d]["mu_A"])
         assert strain[d].shape == psd[d].shape == f.shape
+    # The native walk accepts only positive calibration widths.
+    packed = fast_prior(from_band(s, f, strain, psd).band)
+    assert packed.shape == (2, 20, 10)
 
 
 @pytest.mark.parametrize(

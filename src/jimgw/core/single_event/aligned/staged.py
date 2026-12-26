@@ -20,6 +20,7 @@ from jimgw.core.single_event.aligned import (
     proposals,
     reweight,
 )
+from jimgw.core.single_event.aligned.limits import check_schedule
 from jimgw.core.single_event.aligned.sites import response_geometry
 from jimgw.core.single_event.detector import GroundBased2G
 
@@ -708,6 +709,9 @@ def run(
     sampling_bounds and the support fraction, not the physical densities.
     Only enable trace_walkers for small diagnostic runs with an observer.
     """
+    # The third stage adds 2000 to the seed and its device draws one more.
+    if type(seed) is not int or not 0 <= seed < 2**32 - 2001:
+        raise ValueError("Expected an integer seed from 0 to 2**32 - 2002")
     if type(final_edge_fit) is not bool:
         raise TypeError("Expected boolean final_edge_fit")
     if final_edge_fit:
@@ -1147,7 +1151,13 @@ def run(
     if final is None:
         final = Schedule(2048, 1024 if tidal else 512, 112)
     if final_edge_fit:
-        edge_stage.check_schedule(final.live, final.delete, final.steps, max_iter)
+        check_schedule(
+            final.live,
+            final.delete,
+            final.steps,
+            max_iter,
+            cuda=jax.default_backend() == "gpu",
+        )
     plans = [pilot] * (1 if tidal else 2) + [final]
     prepared = {}
     prepared_prior = None

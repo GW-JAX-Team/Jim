@@ -382,6 +382,7 @@ def sample(
         rng=np.random.default_rng(seed + 1),
         paired=paired,
         whole_stage=whole_stage,
+        dlogz=dlogz,
         device=device,
         history_seed=seed + 1 if device_draws else None,
     )

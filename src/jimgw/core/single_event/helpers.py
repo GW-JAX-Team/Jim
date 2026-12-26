@@ -134,13 +134,14 @@ def get_default_sample_transforms(
         ra_prior = find_specific_prior(prior, "ra")
         isotropic_sky = (
             isinstance(ra_prior, UniformPrior)
-            and bool(jnp.isclose(ra_prior.xmax - ra_prior.xmin, 2 * jnp.pi))
+            and bool(jnp.isclose(ra_prior.xmin, 0.0))
+            and bool(jnp.isclose(ra_prior.xmax, 2 * jnp.pi))
             and isinstance(find_specific_prior(prior, "dec"), CosinePrior)
         )
         if not isotropic_sky:
             raise ValueError(
                 "space='unit_cube' with detector_frame_sky=True assumes an isotropic "
-                "sky prior (ra uniform over one period, dec cosine). Put the prior on "
+                "sky prior (ra uniform from 0 to 2 pi, dec cosine). Put the prior on "
                 "azimuth/zenith instead, or pass detector_frame_sky=False to map "
                 "ra/dec directly."
             )

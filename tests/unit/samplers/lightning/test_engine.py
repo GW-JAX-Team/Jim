@@ -182,7 +182,13 @@ def test_summary_preserves_support_error(monkeypatch):
         invalid=False,
     )
     args = (state, np.array([-1.0]), np.array([2.0]), np.array([8, 8]))
-    options = {"hits": 5, "trials": 16, "paired": True, "whole_stage": True}
+    options = {
+        "hits": 5,
+        "trials": 16,
+        "paired": True,
+        "whole_stage": True,
+        "dlogz": 0.1,
+    }
     observed = []
     histories = engine._device_histories
 
@@ -203,3 +209,39 @@ def test_summary_preserves_support_error(monkeypatch):
     assert candidate.log_evidence == host.log_evidence
     np.testing.assert_array_equal(candidate.weights, host.weights)
     np.testing.assert_array_equal(candidate.points, host.points)
+
+
+@pytest.mark.parametrize(("remaining", "converged"), [(0.1, True), (0.2, False)])
+def test_last_permitted_batch(remaining, converged):
+    """Accept a run that meets the tolerance on its last batch, and no other."""
+    state = engine.SamplerState(
+        iteration=1,
+        live=np.array([[0.3], [0.4], [0.6], [0.9]]),
+        levels=np.array([-1.0, 0.0, 1.0, 2.0]),
+        history=np.array([[[0.1, -3.0], [0.2, -2.0]]]),
+        accepts=np.array([2]),
+        log_mass=-1.0,
+        log_integral=1.0,
+        remaining=remaining,
+        invalid=False,
+    )
+
+    def summarize():
+        return engine.summarize(
+            state,
+            np.zeros(1),
+            np.ones(1),
+            np.array([8]),
+            hits=4,
+            trials=4,
+            rng=np.random.default_rng(1),
+            paired=True,
+            whole_stage=True,
+            dlogz=0.1,
+        )
+
+    if converged:
+        assert summarize().remaining_dlogz == remaining
+    else:
+        with pytest.raises(engine.IterationLimitError):
+            summarize()

@@ -65,11 +65,15 @@ def read_envelope(
     def at_nodes(values):
         return InterpolatedUnivariateSpline(np.log(f), values)(np.log(nodes))
 
+    mean = at_nodes(amp - 1)
     return {
         "f": nodes,
-        "mu_A": at_nodes(amp - 1),
+        "mu_A": mean,
         "mu_phi": at_nodes(phase),
-        "sigma_A": np.maximum(at_nodes(np.abs(amp_high - amp_low) / 2), min_width),
+        # The likelihood varies the amplitude after the mean correction.
+        "sigma_A": np.maximum(
+            at_nodes(np.abs(amp_high - amp_low) / 2) / (1 + mean), min_width
+        ),
         "sigma_phi": np.maximum(
             at_nodes(np.abs(phase_high - phase_low) / 2), min_width
         ),

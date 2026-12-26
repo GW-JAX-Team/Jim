@@ -269,8 +269,9 @@ class TestUnitCube:
         [
             (UniformPrior(1.0, 2.0, ["ra"]), CosinePrior(["dec"])),
             (UniformPrior(0.0, 2 * PI, ["ra"]), UniformPrior(-0.5, 0.5, ["dec"])),
+            (UniformPrior(-PI, PI, ["ra"]), CosinePrior(["dec"])),
         ],
-        ids=["restricted_ra", "uniform_dec"],
+        ids=["restricted_ra", "uniform_dec", "shifted_ra"],
     )
     def test_a_non_isotropic_sky_prior_cannot_use_the_detector_frame_sky(
         self, ifos, ra, dec

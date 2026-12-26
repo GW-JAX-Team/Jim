@@ -164,9 +164,9 @@ def run(
         raise typer.Exit(code=2)
 
     try:
-        with open(config, "rb") as f:
-            raw = tomllib.load(f)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        text = config.read_bytes()
+        raw = tomllib.loads(text.decode())
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         typer.echo(f"Error reading config {config}:\n{exc}", err=True)
         raise typer.Exit(code=2) from exc
 
@@ -184,7 +184,7 @@ def run(
         try:
             aligned = AlignedConfig.model_validate(raw)
             _log_versions(aligned.sampler.type)
-            typer.echo(run_aligned(aligned, config, check=check))
+            typer.echo(run_aligned(aligned, config, text, check=check))
         except (
             ValueError,
             OSError,

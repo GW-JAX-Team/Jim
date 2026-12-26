@@ -23,6 +23,7 @@ from jimgw.core.single_event.aligned import (
 )
 
 from . import edge_time
+from .limits import check_schedule
 
 
 class StageAdapter(edge_time.Adapter):
@@ -426,27 +427,16 @@ def _stage(
     return result, saved[active], times[active]
 
 
-def check_schedule(n_live, n_delete, steps, max_iter):
-    """Refuse a final schedule the native walk cannot run, before search when called by Jim."""
-    if (
-        type(n_live) is not int
-        or type(n_delete) is not int
-        or type(steps) is not int
-        or type(max_iter) is not int
-        or not 1 <= n_delete <= n_live - 4
-        or (n_live - n_delete) % 2
-        or n_live > 8192
-        or not 1 <= steps <= 1024
-        or not 1 <= max_iter <= 65536
-        or max_iter * n_delete > 2**20
-    ):
-        raise ValueError("Invalid edge stage size")
-
-
 def driver(plan, n_live, n_delete, max_iter):
     """Bind the final walk to one sampler invocation and one ordered time output."""
     plan.verify()
-    check_schedule(n_live, n_delete, plan.walk.steps, max_iter)
+    check_schedule(
+        n_live,
+        n_delete,
+        plan.walk.steps,
+        max_iter,
+        cuda=jax.default_backend() == "gpu",
+    )
     lib = fused.registered_library(plan.walk.target)
     starts = []
     output = []

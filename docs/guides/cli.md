@@ -203,7 +203,7 @@ Supply a common band with exactly the following arrays, repeating the H1 entries
 | `H1_strain` | Complex128 strain on the grid |
 | `H1_psd` | Positive float64 one-sided strain PSD on the grid, with optional positive infinity in a low-frequency prefix |
 | `H1_f` | Ten logarithmically spaced calibration frequencies in $\mathrm{Hz}$ |
-| `H1_mu_A`, `H1_sigma_A` | Ten fractional amplitude means and standard deviations |
+| `H1_mu_A`, `H1_sigma_A` | Ten fractional amplitude means, and standard deviations relative to the mean-corrected amplitude |
 | `H1_mu_phi`, `H1_sigma_phi` | Ten phase means and standard deviations in radians |
 
 For example, write the arrays from your conditioning code with NumPy.

@@ -296,9 +296,14 @@ FAST_INLINE FastBlockSums fast_band_solve(const float4 (*sums)[2], const float* 
     L[k][3] = f2 * s1.w + pr[3];
   }
   FastBlockSums out = {0, 0, 0, 0, 0, 0, 0, 0, true};
-  float prod = 1.0f;
+  // The product of all ten factors can overflow for narrow priors, so take two logarithms.
+  float prod = 1.0f, log_half = 0.0f;
 #pragma unroll
   for (int j = 0; j < kFastNodes; ++j) {
+    if (j == kFastNodes / 2) {
+      log_half = logf(prod);
+      prod = 1.0f;
+    }
     float a = L[j][0];
 #pragma unroll
     for (int k = (j > 3 ? j - 3 : 0); k < j; ++k) a -= L[k][j - k] * L[k][j - k];
@@ -318,7 +323,7 @@ FAST_INLINE FastBlockSums fast_band_solve(const float4 (*sums)[2], const float* 
       L[j][i - j] = b * inv[j];
     }
   }
-  out.log_diag = logf(prod);
+  out.log_diag = log_half + logf(prod);
 #pragma unroll
   for (int i = 0; i < kFastNodes; ++i) {
     float a1 = g[i], a2 = v[i], a3 = w[i];

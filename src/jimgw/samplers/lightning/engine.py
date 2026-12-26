@@ -461,6 +461,7 @@ def summarize(
     rng,
     paired,
     whole_stage,
+    dlogz,
     device=None,
     history_seed=None,
 ):
@@ -470,7 +471,7 @@ def summarize(
     it = int(state.iteration)
     if bool(state.invalid):
         raise ValueError("Invalid density, tied cutoff or stalled constrained walk")
-    if it >= max_iter:
+    if it >= max_iter and not float(state.remaining) <= dlogz:
         raise IterationLimitError(f"Reached {it} batches")
     order = (
         slice(None)

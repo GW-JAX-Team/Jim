@@ -1,6 +1,7 @@
 """Native library reuse, invalidation and recovery without a GPU."""
 
 import os
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -149,6 +150,8 @@ def test_concurrent_publication(tmp_path):
 
 def test_fresh_processes(tmp_path, monkeypatch):
     """Build and load real native code from separate Python interpreters."""
+    if not shutil.which("c++"):
+        pytest.skip("C++ compiler unavailable")
     monkeypatch.setenv("JIM_NATIVE_CACHE_DIR", str(tmp_path / "cache"))
     code = """
 import ctypes, sys

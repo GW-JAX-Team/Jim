@@ -11,6 +11,15 @@ import pytest
 jax.config.update("jax_enable_x64", True)
 
 
+for _module in ("aligned", "native"):
+    pytest.importorskip(
+        f"ripplegw.waveforms.cbc.{_module}",
+        reason="Install ripple with aligned waveform support to test the fast sampler.",
+        exc_type=ModuleNotFoundError,
+    )
+
+from ripplegw.waveforms.cbc import native as ripple_native
+
 from jimgw.core.single_event import fused
 from jimgw.core.single_event.aligned import (
     binning,
@@ -19,12 +28,6 @@ from jimgw.core.single_event.aligned import (
     native,
     proposals,
     staged,
-)
-
-ripple_native = pytest.importorskip(
-    "ripplegw.waveforms.cbc.native",
-    reason="Install ripple with native aligned waveforms to test the fast sampler.",
-    exc_type=ModuleNotFoundError,
 )
 
 BACKEND = "cuda" if jax.default_backend() == "gpu" else "cpu"
@@ -480,6 +483,47 @@ def test_fast_walk_and_stage(fast_lib, tidal, sites, monkeypatch):
         np.testing.assert_array_equal(new, old)
     with pytest.raises(ValueError, match="banded fast walk"):
         native.prepare_walk(walk_target, 4, chart, bounds, grid, fast_meta=meta)
+
+
+@pytest.mark.parametrize("wide", ["sigma_A", "sigma_phi"])
+def test_fast_walk_with_one_narrow_width(fast_lib, wide):
+    """Keep the wide calibration term when the widths of the other are close to zero."""
+    settings, f, data, psd, truth = _detector_band()
+    for cal in settings["calibration"].values():
+        cal["sigma_A"] = np.full(10, 1e-5)
+        cal["sigma_phi"] = np.full(10, 1e-5)
+        cal[wide] = np.full(10, 0.1)
+    psd = {name: noise / 30 for name, noise in psd.items()}
+    wf = ripple_native.register(fast_lib, BACKEND)
+    density = native.register(fast_lib, BACKEND)
+    model = likelihood.from_band(
+        settings, f, data, psd, waveform_kernel=wf, fixed_geometry=True
+    )
+    fid = staged.point_fiducial(model, truth)
+    chart, bounds = proposals.sampling_chart(model, fid.intrinsic["M_c"])
+    chart, bounds = coordinates.detector_chart(chart, bounds)
+    grid, meta = binning.fast_pilot(model, fid, wf)
+    walk = native.prepare_walk(
+        native.register_walk(fast_lib, BACKEND, stage=False),
+        4,
+        chart,
+        bounds,
+        grid,
+        banded=True,
+        fast_meta=meta,
+    )
+    lo, hi = np.asarray(bounds, dtype=float).T
+    u = (np.asarray(chart.forward(jax.numpy.asarray(truth))) - lo) / (hi - lo)
+    u = u[None].astype(np.float32)
+    x, log_prior, _ = native.transform(chart, density, with_beams=True)(
+        lo + (hi - lo) * u[0].astype(float)
+    )
+    exact = model.calibration(model.point(x))
+    offset = float(log_prior) + float(np.log(hi - lo).sum())
+    score = float(np.asarray(walk.initial_scores(u))[0]) - offset
+    assert bool(exact.valid)
+    assert abs(float(exact.correction)) > 1.0
+    assert abs(score - float(exact.value)) < 0.1 * abs(float(exact.correction))
 
 
 @pytest.mark.parametrize("edges", [64, 566, 1024])

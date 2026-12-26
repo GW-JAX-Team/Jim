@@ -53,6 +53,13 @@ def test_bad_stream_seed(seed):
         )
 
 
+@pytest.mark.parametrize("seed", [True, -1, 2**32 - 2001, 0.1])
+def test_bad_run_seed(seed):
+    """Refuse a seed before the search if a later stage would leave the range."""
+    with pytest.raises(ValueError, match="integer seed"):
+        staged.run(None, None, None, None, seed=seed)
+
+
 def test_missing_device():
     with pytest.raises(ValueError, match="device"):
         engine.integrate([0.0], [1], 0.0, None, history_seed=0)

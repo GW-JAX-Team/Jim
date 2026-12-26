@@ -53,6 +53,14 @@ def native(tmp_path_factory):
     return register_native(compile_native(tmp_path_factory.mktemp("cpu"), "cpu"), "cpu")
 
 
+@pytest.fixture
+def on_cpu():
+    """Run on the only platform for which the handler is registered."""
+    with jax.default_device(jax.devices("cpu")[0]):
+        yield
+
+
+@pytest.mark.usefixtures("on_cpu")
 @pytest.mark.parametrize("size", [1, 255, 256, 257, 513])
 def test_cpu_matches_complex_oracle(native, size):
     """Cover tails and exact block boundaries on both paths."""
@@ -63,6 +71,7 @@ def test_cpu_matches_complex_oracle(native, size):
         np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=1e-11)
 
 
+@pytest.mark.usefixtures("on_cpu")
 def test_transforms(native):
     """Batch distance ratios and differentiate through the optional handler."""
     args = inputs(17)

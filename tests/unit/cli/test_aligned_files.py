@@ -113,6 +113,8 @@ def test_envelope_matches_bilby(tmp_path, correction):
     envelope(tmp_path / "e.txt")
     prior = read_envelope(tmp_path / "e.txt", 20, 896, correction, min_width=1e-5)
     np.testing.assert_allclose(prior["f"], np.geomspace(20, 896, 10), rtol=1e-14)
+    # Bilby gives the width of the total amplitude, not of the part after the mean.
+    prior["sigma_A"] = prior["sigma_A"] * (1 + prior["mu_A"])
     for key, value in BILBY[correction].items():
         np.testing.assert_allclose(prior[key][[0, 4, 9]], value, rtol=1e-8)
 

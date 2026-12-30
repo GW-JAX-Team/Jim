@@ -306,7 +306,8 @@ LOCAL void score_move(Walk w,State& s,double* table) {
 #ifdef JIM_GROUPED_WALKS
   if (threadIdx.x%Width) return;
 #endif
-  const double value=out[4] ? out[0] : (density_finite(out[1]) ? out[1] : NAN);
+  // This walk keeps the linear calibration factor. The dense weights use the full one.
+  const double value=out[4] ? out[0] : NAN;
   const float trial=float(s.x[10]+value+w.box[20]);
   s.fatal=!density_finite(trial) && !(trial<0);
   s.take=density_finite(trial) && trial>(w.pool ? w.pool[11*w.rows-1] : *w.cut);

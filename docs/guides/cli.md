@@ -278,7 +278,7 @@ The mass prior is uniform in component masses within the configured support.
 The distance density scales as the square of the luminosity distance.
 The tidal model also requires `ra` and `dec` in radians and the upper bound `lambda_max` on each tidal deformability.
 The black hole model samples the sky.
-The likelihood marginalizes over phase and calibration and uses a phase-only score when the local calibration expansion is invalid.
+The likelihood marginalizes over the calibration errors and the phase, for calibration errors of any size.
 
 Each of `sampler.pilot` and `sampler.final` takes `live`, `delete` and `steps`.
 The first two specify live points and replacements per batch, and the last sets the moves per replacement.

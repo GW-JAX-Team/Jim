@@ -35,11 +35,17 @@ EXACT_LOCAL void exact_triu_pair(int p, int& r, int& c) {
   c = r + rem;
 }
 
-// Exact fp64 10-node calibration marginalization with explicit phase fallback.
+struct ExactSolve {
+  double lower[6][kExactGram], rhs[6][3 * kExactNodes];
+};
+
+// Integrate over ten calibration nodes for each orbital phase, for a factor
+// linear in the errors. This needs no limit. Return what is left to integrate
+// over the phase, and its constant offset (NaN on failure).
 // Input moments per detector d: [0..2]=z_re,z_im,hh; [3..12]=dz_re; [13..22]=dz_im;
 // [23..32]=dh; [33..87]=upper-triangle Gram (55).
-EXACT_LOCAL double exact_marginalise_10(int sites, const double* det_moments,
-                                        const double* sigmas, bool phase_fallback) {
+EXACT_LOCAL double exact_solve_10(int sites, const double* det_moments, const double* sigmas,
+                                  ExactSolve& solve, PhaseForm& phase) {
   double z_re = 0.0, z_im = 0.0, hh = 0.0;
   for (int d = 0; d < sites; ++d) {
     const double* m = det_moments + d * kExactPerDet;
@@ -47,126 +53,87 @@ EXACT_LOCAL double exact_marginalise_10(int sites, const double* det_moments,
     z_im += m[1];
     hh += m[2];
   }
-  const auto ps = phase_stats(z_re, z_im);
-  const double base = ps.value - 0.5 * hh;
-  if (!density_finite(base)) return NAN;
-  const double invalid = phase_fallback ? base : NAN;
-
   const int blocks = 2 * sites;
-  double L[kExactGram];
-  double rhs[3 * kExactNodes];
-  double xg[6 * kExactNodes], xv[6 * kExactNodes], xw[6 * kExactNodes];
-  double logdet = 0.0, s00 = 0.0, s01 = 0.0, s11 = 0.0, w0 = 0.0, w1 = 0.0;
-
+  double form[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, logdet = 0.0;
   for (int blk = 0; blk < blocks; ++blk) {
-    const int d = blk >> 1, part = blk & 1;
-    const double* m = det_moments + d * kExactPerDet;
-    const double* dz_re = m + 3;
-    const double* dz_im = m + 13;
-    const double* dh = m + 23;
-    const double* gram = m + 33;
+    const int part = blk & 1;
+    const double* m = det_moments + (blk >> 1) * kExactPerDet;
+    const double *dz_re = m + 3, *dz_im = m + 13, *dh = m + 23, *gram = m + 33;
     const double* sig = sigmas + blk * kExactNodes;
-
-    // Form whitened precision block I + diag(sig) * Gram * diag(sig) in lower triangle.
-    for (int r = 0, p = 0; r < kExactNodes; ++r) {
-      for (int c = r; c < kExactNodes; ++c, ++p) {
-        L[c * (c + 1) / 2 + r] = (r == c ? 1.0 : 0.0) + sig[r] * gram[p] * sig[c];
-      }
-    }
-    // Cholesky factorization L L^T = M_blk.
-    for (int j = 0; j < kExactNodes; ++j) {
-      double v = L[j * (j + 1) / 2 + j];
-      for (int k = 0; k < j; ++k) {
-        const double ljk = L[j * (j + 1) / 2 + k];
-        v -= ljk * ljk;
-      }
-      if (!(v > 0.0) || !density_finite(v)) return invalid;
-      const double diag = sqrt(v);
-      L[j * (j + 1) / 2 + j] = diag;
-      logdet += log(diag);
-      for (int i = j + 1; i < kExactNodes; ++i) {
-        double off = L[i * (i + 1) / 2 + j];
-        for (int k = 0; k < j; ++k) off -= L[i * (i + 1) / 2 + k] * L[j * (j + 1) / 2 + k];
-        L[i * (i + 1) / 2 + j] = off / diag;
-      }
-    }
-    // Forward solve L * [y_g, y_x, y_y] = [g, j_x, j_y] in whitened coordinates.
+    double* l = solve.lower[blk];
+    // Whitened precision I + diag(sig) * Gram * diag(sig) in the lower triangle.
+    for (int r = 0, p = 0; r < kExactNodes; ++r)
+      for (int c = r; c < kExactNodes; ++c, ++p)
+        l[c * (c + 1) / 2 + r] = (r == c ? 1.0 : 0.0) + sig[r] * gram[p] * sig[c];
     for (int i = 0; i < kExactNodes; ++i) {
-      const double jx = sig[i] * (part ? dz_im[i] : dz_re[i]);
-      const double jy = sig[i] * (part ? -dz_re[i] : dz_im[i]);
-      const double gi = jx * ps.x + jy * ps.y - (part ? 0.0 : sig[i] * dh[i]);
-      double a0 = gi, a1 = jx, a2 = jy;
-      for (int k = 0; k < i; ++k) {
-        const double lik = L[i * (i + 1) / 2 + k];
-        a0 -= lik * rhs[3 * k + 0];
-        a1 -= lik * rhs[3 * k + 1];
-        a2 -= lik * rhs[3 * k + 2];
+      double* line = l + i * (i + 1) / 2;
+      for (int j = 0; j < i; ++j) {
+        const double* above = l + j * (j + 1) / 2;
+        for (int k = 0; k < j; ++k) line[j] -= line[k] * above[k];
+        line[j] /= above[j];
+        line[i] -= line[j] * line[j];
       }
-      const double inv_d = 1.0 / L[i * (i + 1) / 2 + i];
-      a0 *= inv_d;
-      a1 *= inv_d;
-      a2 *= inv_d;
-      rhs[3 * i + 0] = a0;
-      rhs[3 * i + 1] = a1;
-      rhs[3 * i + 2] = a2;
-      s00 += a1 * a1;
-      s01 += a1 * a2;
-      s11 += a2 * a2;
-      w0 += a0 * a1;
-      w1 += a0 * a2;
+      if (!(line[i] > 0.0) || !density_finite(line[i])) return NAN;
+      line[i] = sqrt(line[i]);
+      logdet += log(line[i]);
+      // Cosine and sine of the phase, and the part without the phase.
+      double* y = solve.rhs[blk] + 3 * i;
+      y[0] = sig[i] * (part ? -dz_im[i] : dz_re[i]);
+      y[1] = sig[i] * (part ? dz_re[i] : dz_im[i]);
+      y[2] = part ? 0.0 : -sig[i] * dh[i];
+      for (int side = 0; side < 3; ++side) {
+        for (int k = 0; k < i; ++k) y[side] -= line[k] * solve.rhs[blk][3 * k + side];
+        y[side] /= line[i];
+      }
+      form[0] += y[0] * y[0];
+      form[1] += y[0] * y[1];
+      form[2] += y[1] * y[1];
+      form[3] += y[0] * y[2];
+      form[4] += y[1] * y[2];
+      form[5] += y[2] * y[2];
     }
-    // Store L^T^-1 inputs for back-substitution after rank-2 phase update.
-    double* og = xg + blk * kExactNodes;
-    double* ox = xv + blk * kExactNodes;
-    double* oy = xw + blk * kExactNodes;
-    // Save L^-1 * rhs first, then backsolve L^T using L right here!
+  }
+  phase = {z_re + form[3], z_im + form[4], form[0], form[1], form[2]};
+  return 0.5 * (form[5] - hh) - logdet;
+}
+
+// Best errors at the nodes for the unit vector (c, s) of the phase, amplitude
+// and phase for each detector, and the filter of the linear factor there.
+EXACT_LOCAL void exact_errors_10(int sites, const double* det_moments, const double* sigmas,
+                                 const ExactSolve& solve, double c, double s, double* errors,
+                                 double* moved) {
+  moved[0] = moved[1] = 0.0;
+  for (int d = 0; d < sites; ++d) {
+    moved[0] += det_moments[d * kExactPerDet];
+    moved[1] += det_moments[d * kExactPerDet + 1];
+  }
+  for (int blk = 0; blk < 2 * sites; ++blk) {
+    const int part = blk & 1;
+    const double* m = det_moments + (blk >> 1) * kExactPerDet;
+    double* x = errors + blk * kExactNodes;
     for (int i = kExactNodes - 1; i >= 0; --i) {
-      double a0 = rhs[3 * i + 0], a1 = rhs[3 * i + 1], a2 = rhs[3 * i + 2];
-      for (int k = i + 1; k < kExactNodes; ++k) {
-        const double lki = L[k * (k + 1) / 2 + i];
-        a0 -= lki * og[k];
-        a1 -= lki * ox[k];
-        a2 -= lki * oy[k];
-      }
-      const double inv_d = 1.0 / L[i * (i + 1) / 2 + i];
-      og[i] = a0 * inv_d;
-      ox[i] = a1 * inv_d;
-      oy[i] = a2 * inv_d;
+      const double* y = solve.rhs[blk] + 3 * i;
+      double v = y[0] * c + y[1] * s + y[2];
+      for (int k = i + 1; k < kExactNodes; ++k) v -= solve.lower[blk][k * (k + 1) / 2 + i] * x[k];
+      x[i] = v / solve.lower[blk][i * (i + 1) / 2 + i];
     }
-  }
-
-  double det = 0.0, dx = 0.0, dy = 0.0;
-  if (!phase_update(ps, s00, s01, s11, w0, w1, det, dx, dy)) return invalid;
-
-  // Quadratic form g^T (M - J^T H J)^-1 g = sum_blk ||y_g||^2 + w0*dx + w1*dy
-  // Wait: compute directly from whitened shift = og + ox*dx + oy*dy, and quadratic:
-  // Note y_g^T (y_g + y_x*dx + y_y*dy) = sum_blk y_g^T y_g + w0*dx + w1*dy!
-  // Let's also check peak = max |shift| across all whitened nodes.
-  double peak = 0.0, quad = 0.0;
-  for (int blk = 0; blk < blocks; ++blk) {
-    const int d = blk >> 1, part = blk & 1;
-    const double* m = det_moments + d * kExactPerDet;
-    const double* dz_re = m + 3;
-    const double* dz_im = m + 13;
-    const double* dh = m + 23;
-    const double* sig = sigmas + blk * kExactNodes;
-    const double* og = xg + blk * kExactNodes;
-    const double* ox = xv + blk * kExactNodes;
-    const double* oy = xw + blk * kExactNodes;
     for (int i = 0; i < kExactNodes; ++i) {
-      const double shift = og[i] + ox[i] * dx + oy[i] * dy;
-      if (!density_finite(shift)) return invalid;
-      peak = fmax(peak, fabs(shift));
-      const double jx = sig[i] * (part ? dz_im[i] : dz_re[i]);
-      const double jy = sig[i] * (part ? -dz_re[i] : dz_im[i]);
-      const double gi = jx * ps.x + jy * ps.y - (part ? 0.0 : sig[i] * dh[i]);
-      quad += gi * shift;
+      x[i] *= sigmas[blk * kExactNodes + i];
+      moved[0] += x[i] * (part ? -m[13 + i] : m[3 + i]);
+      moved[1] += x[i] * (part ? m[3 + i] : m[13 + i]);
     }
   }
-  if (!(peak < 3.0)) return invalid;
-  const double corr = 0.5 * quad - logdet - 0.5 * log(det);
-  const double val = base + corr;
-  return (density_finite(corr) && density_finite(val)) ? val : invalid;
+}
+
+// Add to sums how the full calibration factor changes one product of the
+// template, for amplitude and phase errors a and p at this frequency.
+// The full factor is (1 + a) (2 + ip) / (2 - ip), the linear one 1 + a + ip.
+EXACT_LOCAL void exact_factor(double a, double p, double re, double im, double power, double* sums) {
+  const double scale = p / (4.0 + p * p);
+  const double x = -2.0 * p * (1.0 + a) * scale, y = (4.0 * a - p * p) * scale;
+  sums[0] += re * x - im * y;
+  sums[1] += re * y + im * x;
+  sums[2] -= power * p * p;
 }
 
 EXACT_LOCAL void exact_prepare_candidate(const double* pt, const double* cfg, const double* meta,
@@ -200,6 +167,37 @@ EXACT_LOCAL void exact_prepare_candidate(const double* pt, const double* cfg, co
 
 constexpr int kExactTile = 128;
 
+// Integrate over the phase with one warp once the moments are complete.
+// Leave the best errors, the filter there and the value in shared memory.
+__device__ __forceinline__ void exact_finish(int sites, const double* moments, const double* sigma,
+                                             int tid, PhaseForm& form, double* errors,
+                                             double* moved, double& value) {
+  ExactSolve solve;
+  if (tid == 0) value = exact_solve_10(sites, moments, sigma, solve, form);
+  __syncthreads();
+  if (tid < 32 && density_finite(value)) {
+    double c, s;
+    const double integral = phase_integral<32>(form, c, s, tid);
+    if (tid == 0) {
+      exact_errors_10(sites, moments, sigma, solve, c, s, errors, moved);
+      value += integral;
+    }
+  }
+  __syncthreads();
+}
+
+// Collect what each thread found at its own frequencies.
+__device__ __forceinline__ void exact_publish(const double* own, double (*parts)[3], int tid,
+                                              const double* moved, double value, double* out) {
+  for (int i = 0; i < 3; ++i) parts[tid][i] = own[i];
+  __syncthreads();
+  if (tid != 0) return;
+  double sums[3] = {0.0, 0.0, 0.0};
+  for (int t = 0; t < kExactTile; ++t)
+    for (int i = 0; i < 3; ++i) sums[i] += parts[t][i];
+  *out = value + factor_change(moved, sums[0], sums[1], sums[2]);
+}
+
 template<bool Factored, bool Common>
 __device__ __forceinline__ void exact_device(const double* points, const double* cfg, const double* meta,
                                       const double* freq, const double* data, const double* weight,
@@ -213,6 +211,8 @@ __device__ __forceinline__ void exact_device(const double* points, const double*
   __shared__ double prod[kExactTile][3];
   __shared__ double btile[kExactTile][kExactNodes];
   __shared__ double moments[3 * kExactPerDet];
+  __shared__ double errors[6 * kExactNodes], moved[2], value;
+  __shared__ PhaseForm form;
 
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
@@ -300,9 +300,36 @@ __device__ __forceinline__ void exact_device(const double* points, const double*
   }
   __syncthreads();
 
-  if (tid == 0) {
-    out[row] = exact_marginalise_10(sites, moments, sigma, meta[3] == 1.0);
+  exact_finish(sites, moments, sigma, tid, form, errors, moved, value);
+  // Evaluate the waveform again, now with the errors at each frequency.
+  double own[3] = {0.0, 0.0, 0.0};
+  for (int64_t k = tid; k < nf; k += kExactTile) {
+    double amp, phase;
+    if constexpr (Factored) {
+      const double* column = freq + k;
+      ripple_native::point<true, true>(coeff, tidal, *column, amp, phase, &mass, column, int(nf));
+    } else {
+      ripple_native::point(coeff, tidal, freq[k], amp, phase);
+    }
+    for (int d = 0; d < sites; ++d) {
+      const double* line = basis + ((Common ? 0 : d) * nf + k) * kExactNodes;
+      const double* at = errors + 2 * d * kExactNodes;
+      double a = 0.0, p = 0.0;
+      for (int i = 0; i < kExactNodes; ++i) {
+        a += line[i] * at[i];
+        p += line[i] * at[kExactNodes + i];
+      }
+      const double* b = beams + 3 * d;
+      double sn, cs;
+      sincos(phase - 6.2831853071795864769 * freq[k] * b[2], &sn, &cs);
+      const double hr = amp * (cs * b[0] - sn * b[1]), hi = amp * (sn * b[0] + cs * b[1]);
+      const double w = weight[d * nf + k];
+      const double* dk = data + 2 * (d * nf + k);
+      exact_factor(a, p, w * (dk[0] * hr + dk[1] * hi), w * (dk[0] * hi - dk[1] * hr),
+                   w * (hr * hr + hi * hi), own);
+    }
   }
+  exact_publish(own, prod, tid, moved, value, out + row);
 }
 
 template<bool Factored>
@@ -341,6 +368,8 @@ __global__ void __launch_bounds__(128, 3) cubic_exact_cuda(
   __shared__ double products[3][3 * kExactTile];
   __shared__ double values[5 * kExactTile];
   __shared__ double sums[3 * kExactPerDet];
+  __shared__ double errors[6 * kExactNodes], moved[2], value;
+  __shared__ PhaseForm form;
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   const double* inverse = basis + 4 * nf;
@@ -402,7 +431,46 @@ __global__ void __launch_bounds__(128, 3) cubic_exact_cuda(
     for (int d = 0; d < 3; ++d)
       cubic::restore(sums + d * kExactPerDet, inverse, products[d], tid);
   __syncthreads();
-  if (tid == 0) out[row] = exact_marginalise_10(3, sums, sigma, meta[3] == 1.);
+  exact_finish(3, sums, sigma, tid, form, errors, moved, value);
+  // Turn the errors at the nodes into local spline coefficients.
+  if (tid < 60) {
+    double local = 0.;
+    for (int i = 0; i < 10; ++i) local += inverse[10 * (tid % 10) + i] * errors[tid - tid % 10 + i];
+    values[tid] = local;
+  }
+  __syncthreads();
+  double own[3] = {0., 0., 0.};
+  base = 0;
+  for (int t = 0; t < tiles; ++t) {
+    int count, first;
+    // The first pass has checked every header.
+    cubic::parse(directory + 4*t, base, nf - base, count, first);
+    if (tid < count) {
+      const int k = base + tid;
+      double amp, phase;
+      ripple_native::point<true, true>(coeff, tidal, freq[k], amp, phase, &mass, freq + k, nf);
+      for (int d = 0; d < 3; ++d) {
+        const double* at = values + 20*d + first;
+        double a = 0., p = 0.;
+        for (int i = 0; i < 4; ++i) {
+          a += basis[4*k + i] * at[i];
+          p += basis[4*k + i] * at[10 + i];
+        }
+        const double* b = beams + 3*d;
+        double sn, cs;
+        sincos(phase - 6.2831853071795864769 * freq[k] * b[2], &sn, &cs);
+        const double hr = amp * (cs * b[0] - sn * b[1]);
+        const double hi = amp * (sn * b[0] + cs * b[1]);
+        const double w = weight[d * nf + k];
+        const double* dk = data + 2 * (d * nf + k);
+        exact_factor(a, p, w * (dk[0] * hr + dk[1] * hi), w * (dk[0] * hi - dk[1] * hr),
+                     w * (hr * hr + hi * hi), own);
+      }
+    }
+    base += count;
+  }
+  static_assert(sizeof(products) == sizeof(double[3 * kExactTile][3]));
+  exact_publish(own, reinterpret_cast<double(*)[3]>(products), tid, moved, value, out + row);
 }
 
 __global__ void __launch_bounds__(128, 3) shared_exact_cuda(const double* points, const double* cfg, const double* meta,
@@ -413,58 +481,6 @@ __global__ void __launch_bounds__(128, 3) shared_exact_cuda(const double* points
   if (counted && !active_correction_row(meta, out)) return;
   exact_device<true, true>(points, cfg, meta, freq, data, weight, basis, sigma,
                                      rd, damp, rows, nf, sites, out);
-}
-
-#else
-
-inline double exact_likelihood_cpu_row(const double* pt, const double* cfg, const double* meta,
-                                       const double* freq, const double* data, const double* weight,
-                                       const double* basis, const double* sigma, const double* rd,
-                                       const double* damp, int64_t nf, int sites) {
-  double coeff[81], beams[9];
-  exact_prepare_candidate(pt, cfg, meta, rd, damp, sites, coeff, beams);
-  const bool tidal = cfg[22] != 0.0;
-  double moments[3 * kExactPerDet] = {};
-
-  for (int64_t k = 0; k < nf; ++k) {
-    const double f = freq[k];
-    double amp, phase;
-    ripple_native::point<true, false>(coeff, tidal, f, amp, phase);
-    const double omega = 6.2831853071795864769 * f;
-    for (int d = 0; d < sites; ++d) {
-      const double* b = beams + 3 * d;
-      const double angle = phase - omega * b[2];
-      const double cs = std::cos(angle), sn = std::sin(angle);
-      const double u = cs * b[0] - sn * b[1];
-      const double v = sn * b[0] + cs * b[1];
-      const double hr = amp * u, hi = amp * v;
-      const double w = weight[d * nf + k];
-      const double* dk = data + 2 * (d * nf + k);
-      const double zr = w * (dk[0] * hr + dk[1] * hi);
-      const double zi = w * (dk[0] * hi - dk[1] * hr);
-      const double hh = w * (hr * hr + hi * hi);
-      double* m = moments + d * kExactPerDet;
-      m[0] += zr;
-      m[1] += zi;
-      m[2] += hh;
-      const double* sb = basis + (d * nf + k) * kExactNodes;
-      double* dzr = m + 3;
-      double* dzi = m + 13;
-      double* dh = m + 23;
-      double* gram = m + 33;
-      for (int i = 0; i < kExactNodes; ++i) {
-        const double si = sb[i];
-        dzr[i] += si * zr;
-        dzi[i] += si * zi;
-        dh[i] += si * hh;
-      }
-      for (int i = 0, p = 0; i < kExactNodes; ++i) {
-        const double hsi = hh * sb[i];
-        for (int j = i; j < kExactNodes; ++j, ++p) gram[p] += hsi * sb[j];
-      }
-    }
-  }
-  return exact_marginalise_10(sites, moments, sigma, meta[3] == 1.0);
 }
 
 #endif

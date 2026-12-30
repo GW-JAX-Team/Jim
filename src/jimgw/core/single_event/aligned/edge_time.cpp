@@ -40,7 +40,7 @@ static int evaluate_rows(const double* config, const double* box, const float* g
 #endif
   for (int i = 0; i < count; ++i) {
     alignas(32) float edge_amp[capacity], edge_dphi[capacity], ph_re[capacity], ph_im[capacity];
-    alignas(32) float b_re[capacity], b_im[capacity], b_h[capacity];
+    alignas(32) float b_re[Sites][capacity], b_im[Sites][capacity], b_h[Sites][capacity];
 
     const float* trial = rows + 10 * i;
     double local[15];

@@ -248,7 +248,7 @@ def log_phase(vector):
 
 
 class CalibrationResult(NamedTuple):
-    """Expose the actual branch taken by the local calibration approximation."""
+    """The integral over phase and calibration, with the phase-only value for comparison."""
 
     value: jax.Array
     base: jax.Array
@@ -256,64 +256,28 @@ class CalibrationResult(NamedTuple):
     peak: jax.Array
     valid: jax.Array
 
-    def phase_fallback(self):
-        """Use the uncorrected phase integral outside the local expansion.
 
-        This explicit approximation also covers singular curvature. A
-        nonfinite base likelihood is still a numerical failure.
-        """
-        return jnp.where(
-            self.valid,
-            self.value,
-            jnp.where(jnp.isfinite(self.base), self.base, jnp.nan),
-        )
+def integrate(matches, powers, basis, sigmas, *, return_result=False):
+    """Integrate the likelihood over the orbital phase and the calibration errors.
 
-    def reason(self):
-        """Classify a scalar result on the host, giving numerical failure precedence."""
-        if bool(self.valid):
-            return "accepted"
-        if not np.isfinite(self.value):
-            return "numerical"
-        return "shift"
-
-
-def integrate(
-    matches, powers, basis, sigmas, *, return_result=False, allow_shift_fallback=False
-):
-    """Report a branch decision or supply a scalar for the nested sampler.
-
-    With return_result=True the record includes the phase-only value for
-    finite shifts at or above three sigma. Its valid flag is false there.
-    Scalar evaluation rejects these shifts unless explicitly allowed.
-    Numerical failures yield NaN so samplers can abort, including
-    under jit and vmap. Negative infinity would denote excluded support.
+    A numerical failure yields NaN so samplers can abort, including under
+    jit and vmap. Negative infinity would denote excluded support.
     """
     result = calibration_result(matches, powers, basis, sigmas)
-    if return_result:
-        return result
-    return _calibration_value(result, allow_shift_fallback)
-
-
-def _calibration_value(result, allow_shift_fallback):
-    if allow_shift_fallback is True:
-        return result.value
-    if allow_shift_fallback is not False:
-        raise TypeError("Expected a boolean fallback policy")
-    return jnp.where(result.valid, result.value, jnp.nan)
+    return result if return_result else result.value
 
 
 def calibration_result(matches, powers, basis, sigmas):
-    """Integrate the quadratic calibration expansion in standard-normal node coordinates.
+    """Integrate frequency products over phase and calibration.
 
-    Assemble the complete curvature matrix directly. The phase integral
-    contributes its two-dimensional Hessian through the linearized complex
-    filter. The remaining curvature is the noise-weighted template Gram matrix.
+    Supply for each detector the products of the template with the data
+    and with itself, the spline basis and the prior widths at its nodes.
     """
     sums = [
         _moments(m, h, b, (jnp.sum(m), jnp.sum(h)))
         for m, h, b in zip(matches, powers, basis, strict=True)
     ]
-    return from_sums(sums, sigmas)
+    return from_sums(sums, sigmas, factor_change(matches, powers, basis))
 
 
 def _moments(m, h, b, totals):
@@ -321,44 +285,134 @@ def _moments(m, h, b, totals):
     return (*totals, b.T @ m, b.T @ h, b.T @ (h[:, None] * b))
 
 
-def from_sums(sums, sigmas):
-    """Use identical phase, calibration and validity rules for dense and summarized products."""
+def factor_change(matches, powers, basis):
+    """Return how the full calibration factor changes the sums of the linear one.
+
+    The full factor is (1 + a) (2 + ip) / (2 - ip) and the linear one is
+    1 + a + ip, for amplitude and phase errors a and p. Take the difference
+    at each frequency, where it does not cancel.
+    """
+
+    def change(errors):
+        match = power = 0.0
+        for m, h, b, (size, phase) in zip(matches, powers, basis, errors, strict=True):
+            a, p = b @ size, b @ phase
+            match += jnp.sum(m * factor_excess(a, p))
+            power -= jnp.sum(h * p**2)
+        return match, power
+
+    return change
+
+
+def factor_excess(a, p):
+    """Return the full calibration factor minus the linear one."""
+    return p * (2j * a - p) / (2 - 1j * p)
+
+
+# Points of the integral over the orbital phase. The spacing is one and a
+# half widths of the peak at a matched filter of 1e6.
+_PHASES = 4096
+
+
+def _phase_integral(offset, first, second):
+    """Integrate exp(offset + first . n + n . second . n / 2) over the unit vector n.
+
+    Return the logarithm of the mean over the circle and the best angle.
+    The trapezoidal rule converges exponentially for a periodic function.
+    """
+    turn = 2 * jnp.pi * jnp.arange(_PHASES) / _PHASES
+
+    def exponent(angle):
+        c, s = jnp.cos(angle), jnp.sin(angle)
+        return (
+            first[0] * c
+            + first[1] * s
+            + (second[0, 0] * c * c + second[1, 1] * s * s) / 2
+            + second[0, 1] * c * s
+        )
+
+    logs = exponent(turn)
+    value = offset + jax.scipy.special.logsumexp(logs) - jnp.log(_PHASES)
+    # Two Newton steps from the best point also carry the derivative of the angle.
+    angle = jax.lax.stop_gradient(turn[jnp.argmax(logs)])
+    slope, curvature = jax.grad(exponent), jax.grad(jax.grad(exponent))
+    for _ in range(2):
+        angle = jax.lax.stop_gradient(angle)
+        bend = curvature(angle)
+        step = -slope(angle) / jnp.where(bend < 0, bend, -1.0)
+        angle += jnp.where(bend < 0, jnp.clip(step, -1e-3, 1e-3), 0.0)
+    return value, angle
+
+
+def from_sums(sums, sigmas, change):
+    """Integrate over calibration and phase with the full calibration factor.
+
+    The function change returns what the full factor adds to the total filter
+    and power of the linear one, given the errors of each detector. It enters
+    at the best calibration.
+    """
+    return finish(sums, sigmas, change, *linear_sums(sums, sigmas))
+
+
+def linear_sums(sums, sigmas):
+    """Integrate over the calibration for each orbital phase, and then over the phase.
+
+    With a calibration factor linear in the errors, the log likelihood at a
+    fixed phase is a parabola in them. Its curvature is that of the prior
+    plus the power of the template, so the first integral is exact and
+    always exists. Return it and the best errors in prior widths.
+    """
     from jax.scipy.linalg import block_diag, cho_solve
 
     z = sum(row[0] for row in sums)
-    xy = jnp.stack([z.real, z.imag])
-    base = log_phase(xy) - sum(row[1] for row in sums) / 2
+    power = sum(row[1] for row in sums)
+    total = jnp.stack([z.real, z.imag])
     columns = []
     linear = []
     blocks = []
     for _, _, dz, dh, gram in sums:
-        columns.extend([dz, -1j * dz])
+        columns.extend([dz, 1j * dz])
         linear.extend([dh, jnp.zeros_like(dz.real)])
         blocks.extend([gram, gram])
-    u = jnp.concatenate(columns) * sigmas
-    jac = jnp.stack([u.real, u.imag])
-    gradient = jac.T @ jax.grad(log_phase)(xy) - sigmas * jnp.concatenate(linear)
-    precision = (
-        jnp.eye(len(u))
-        + sigmas[:, None] * block_diag(*blocks) * sigmas[None, :]
-        - jac.T @ jax.hessian(log_phase)(xy) @ jac
-    )
-    factor = jnp.linalg.cholesky(precision)
-    shift = cho_solve((factor, True), gradient)
-    correction = gradient @ shift / 2 - jnp.log(jnp.diag(factor)).sum()
-    # Restrict the local expansion to posterior displacements below three prior sigmas.
-    peak = jnp.max(abs(shift))
-    corrected = base + correction
-    finite = (
-        jnp.all(jnp.isfinite(factor))
-        & jnp.isfinite(peak)
-        & jnp.isfinite(base)
-        & jnp.isfinite(correction)
-        & jnp.isfinite(corrected)
-    )
-    valid = finite & (peak < 3.0)
-    value = jnp.where(valid, corrected, jnp.where(finite, base, jnp.nan))
-    return CalibrationResult(value, base, correction, peak, valid)
+    slopes = jnp.concatenate(columns) * sigmas
+    pull = sigmas * jnp.concatenate(linear)
+    gram = sigmas[:, None] * block_diag(*blocks) * sigmas[None, :]
+    factor = jnp.linalg.cholesky(jnp.eye(len(pull)) + gram)
+    # Real part of the filter turned by an angle: its cosine and sine parts.
+    sides = jnp.stack([slopes.real, slopes.imag, -pull], axis=1)
+    solved = cho_solve((factor, True), sides)
+    form = sides.T @ solved
+    offset = (form[2, 2] - power) / 2 - jnp.log(jnp.diag(factor)).sum()
+    value, angle = _phase_integral(offset, total + form[:2, 2], form[:2, :2])
+
+    shift = solved @ jnp.stack([jnp.cos(angle), jnp.sin(angle), 1.0])
+    return value, shift
+
+
+def finish(sums, sigmas, change, value, shift):
+    """Correct the integral of the linear factor at the best errors, in prior widths."""
+    errors = shift * sigmas
+    parts = []
+    start = 0
+    total = moved = sum(row[0] for row in sums)
+    power = sum(row[1] for row in sums)
+    for _, _, dz, _, _ in sums:
+        middle, stop = start + len(dz), start + 2 * len(dz)
+        size, phase = errors[start:middle], errors[middle:stop]
+        parts.append((size, phase))
+        moved = moved + dz @ (size + 1j * phase)
+        start = stop
+    extra, extra_power = change(parts)
+    base = _filter(total) - power / 2
+    value = value + _filter(moved + extra) - _filter(moved) - extra_power / 2
+    peak = jnp.max(jnp.abs(shift))
+    valid = jnp.isfinite(value) & jnp.isfinite(peak) & jnp.isfinite(base)
+    value = jnp.where(valid, value, jnp.nan)
+    return CalibrationResult(value, base, value - base, peak, valid)
+
+
+def _filter(z):
+    return log_phase(jnp.stack([jnp.real(z), jnp.imag(z)]))
 
 
 def calibration_curve(f, cal):
@@ -447,7 +501,6 @@ def from_band(
     data,
     psd,
     *,
-    allow_shift_fallback=False,
     product_kernel=None,
     waveform_kernel=None,
     fixed_geometry=False,
@@ -471,9 +524,8 @@ def from_band(
     calibration frequency vector for this grid. Each site still has
     its own validation, mean curve, strain, weights and prior widths.
 
-    A finite calibration shift at or above three sigma yields NaN by
-    default. Explicitly enabling the phase-only fallback changes the
-    likelihood. Inspect model.calibration(model.point(x)) for the decision.
+    The integral over the calibration has no limit on the errors. Inspect
+    model.calibration(model.point(x)) for the best errors and their effect.
     """
     from jimgw.core.constants import EARTH_ROTATION_RATE
     from jimgw.core.single_event import waveform
@@ -644,19 +696,20 @@ def from_band(
         return log_phase(jnp.stack([z.real, z.imag])) - sum(h for _, h in totals) / 2
 
     def calibration(p):
-        return from_sums(moments(products(p, apply_mean=True)), sigma)
+        rows = products(p, apply_mean=True)
+        matches, powers, _ = zip(*rows, strict=True)
+        return from_sums(moments(rows), sigma, factor_change(matches, powers, basis))
 
     def calibrated(p):
-        return _calibration_value(calibration(p), allow_shift_fallback)
+        return calibration(p).value
 
     def diagnostics(p):
         rows = products(p)
         totals = [row[2] for row in rows]
-        result = from_sums(moments(rows), jnp.zeros_like(sigma))
         return (
             sum(m for m, _ in totals),
             sum(h for _, h in totals),
-            _calibration_value(result, False),
+            phase(p),
         )
 
     return Dense(

@@ -534,9 +534,7 @@ def correct(plan, result, *, seed, draws, batch):
     plan.verify()
     if result.seal != result.signature(plan):
         raise ValueError("Changed posterior or selected times")
-    exact = native.exact_likelihood(
-        plan.chart.model, plan.exact_target, phase_fallback=True
-    )
+    exact = native.exact_likelihood(plan.chart.model, plan.exact_target)
     return reweight.correct(
         result.posterior,
         plan.chart.model.batch_prior,

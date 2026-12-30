@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from jimgw.core import nested
-from jimgw.core.single_event.aligned import likelihood, reweight
+from jimgw.core.single_event.aligned import reweight
 
 
 def posterior():
@@ -68,13 +68,6 @@ def test_bad_exact():
         reweight.correct(
             posterior(), lambda x: x[:, 0], lambda x: np.full(len(x), np.nan), seed=1
         )
-
-
-def test_calibration_branch():
-    r = likelihood.CalibrationResult(jnp.nan, 5.0, jnp.nan, jnp.nan, False)
-    assert r.phase_fallback() == 5.0
-    assert r._replace(valid=True, value=7.0).phase_fallback() == 7.0
-    assert np.isnan(r._replace(base=-np.inf).phase_fallback())
 
 
 def test_rank_cutoff():

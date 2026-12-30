@@ -253,6 +253,35 @@ def _unpack(z, upper):
     return z[0], gram[0, 0], z[1:], gram[0, 1:], gram[1:, 1:]
 
 
+def _no_change(errors):
+    """Keep the linear calibration factor, as the double-precision walk does."""
+    return 0.0, 0.0
+
+
+def _factor_change(tables, ratios, bases):
+    """Return how the full calibration factor changes the sums of the linear one.
+
+    Take the factors at the edges and interpolate their products with the
+    waveform ratios, as the bins do with the ratios themselves.
+    """
+    first = [(m[:, :1], diag[:, :1], cross[:, :1]) for m, diag, cross in tables]
+
+    def change(errors):
+        match = power = 0.0
+        for table, ratio, basis, (size, phase) in zip(
+            first, ratios, bases, errors, strict=True
+        ):
+            a, p = basis @ size, basis @ phase
+            linear = 1 + a + 1j * p
+            full = linear + dense.factor_excess(a, p)
+            (z, h), (z0, h0) = (_terms(ratio * k, *table) for k in (full, linear))
+            match += z[0] - z0[0]
+            power += h[0] - h0[0]
+        return match, power
+
+    return change
+
+
 def safe_likelihood(strict, raw, *, qualified=False):
     """Keep disabled, singular or failed approximations on strict dense evaluation."""
     if raw is None or qualified is not True:
@@ -305,7 +334,7 @@ def _summarize(
     idx,
     *,
     allow_cutoff=False,
-    phase_fallback=False,
+    full_factor=True,
     bin_kernel=None,
     density_kernels=None,
     walk_tables=None,
@@ -318,6 +347,7 @@ def _summarize(
     ]
     grid = band.grid[idx]
     references = jnp.asarray(fid[:, idx])
+    bases = [b[idx] for b in band.basis]
 
     def raw(x, beams=None):
         point = model.point(x)
@@ -329,6 +359,12 @@ def _summarize(
                 if beams is not None
                 else model.mode_inputs(point, grid)
             )
+            hs = [
+                amp
+                * (beam[0] + 1j * beam[1])
+                * jnp.exp(1j * (phase - 2 * jnp.pi * grid * beam[2]))
+                for beam in beams
+            ]
             sums = [
                 projected_contract(
                     table, grid, ref, amp, phase, beam, kernel=bin_kernel
@@ -341,16 +377,19 @@ def _summarize(
                 contract(table, _ratio(h, ref), kernel=bin_kernel)
                 for table, h, ref in zip(tables, hs, references, strict=True)
             ]
+        if full_factor:
+            ratios = [_ratio(h, ref) for h, ref in zip(hs, references, strict=True)]
+            change = _factor_change(tables, ratios, bases)
+        else:
+            change = _no_change
         if density_kernels is None:
-            result = dense.from_sums(sums, band.sigmas)
+            result = dense.from_sums(sums, band.sigmas, change)
         else:
             from .native import calibration
 
-            result = calibration(sums, band.sigmas, density_kernels)
+            result = calibration(sums, band.sigmas, change, density_kernels)
         inside = jnp.all((x > lo) & (x < hi))
-        if phase_fallback:
-            return jnp.where(inside, result.phase_fallback(), jnp.nan)
-        return jnp.where(inside & result.valid, result.value, jnp.nan)
+        return jnp.where(inside, result.value, jnp.nan)
 
     jax.block_until_ready((tables, grid, references))
     if walk_tables is not None:
@@ -629,7 +668,7 @@ def pilot_tables(
     model,
     fiducial,
     *,
-    phase_fallback=False,
+    full_factor=True,
     bin_kernel=None,
     density_kernels=None,
     walk_tables=None,
@@ -647,8 +686,8 @@ def pilot_tables(
     if fast_tables is not None:
         fast_tables.append(summary)
     sum_kwargs = {}
-    if phase_fallback:
-        sum_kwargs["phase_fallback"] = True
+    if not full_factor:
+        sum_kwargs["full_factor"] = False
     if bin_kernel is not None:
         sum_kwargs["bin_kernel"] = bin_kernel
     if density_kernels is not None:

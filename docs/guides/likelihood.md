@@ -356,13 +356,22 @@ supplies the full phase fit during initialization. The native walk
 evaluates the same fit internally. The joint detector frame is available for
 free sky positions. The tidal model uses the fixed sky.
 
-The calibration calculation factors the amplitude and phase blocks
-for each detector and applies their shared rank-two phase correction.
+The likelihood integrates over the calibration errors first and over
+the orbital phase second. With a calibration factor linear in the
+errors, the log likelihood at a fixed phase is a parabola in them, so
+the first integral is exact and has no limit on the size of the errors.
+The phase integral then uses evenly spaced points. The result is
+corrected for the full calibration factor at the best errors. Up to
+4,096 points are used, which is accurate for a matched filter up to
+about 1e6.
+
+The native calculation factors the amplitude and phase blocks for each
+detector.
 Different spline sizes use zero padding. The native handlers operate
 in double precision and use the portable expressions for derivatives.
 Dense refits and posterior correction remain portable. The binned
-mode requires usable bins and uses the phase-only fallback for invalid
-calibration expansions. To run the portable binned control, omit all
+mode requires usable bins. The double-precision walk keeps the linear
+calibration factor, and the dense weights apply the full one. To run the portable binned control, omit all
 kernel arguments. Also omit `binned_reweight` for the default dense sampler.
 
 ### One kernel per constrained walk

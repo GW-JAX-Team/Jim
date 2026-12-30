@@ -573,7 +573,6 @@ def _write_results(
             "correction_s": result.correction_seconds,
             "analysis_including_correction_s": result.total_seconds,
         },
-        "invalid_calibration": "phase-only",
     }
     payload = json.dumps(summary, indent=2, allow_nan=False)
     np.savez(out / "posterior.npz", **asdict(correction), parameters=np.array(names))

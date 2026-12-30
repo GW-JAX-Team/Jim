@@ -72,7 +72,6 @@ class Result:
     search_seconds: float
     total_seconds: float
     product_kernel: str | None
-    allow_shift_fallback: bool
     mixed_search: bool
     transformed: bool
     correction: reweight.Correction | None = None
@@ -501,9 +500,9 @@ def _correction_scorer(model, exact, refit_target, target, *, compact_calibratio
     _validate_correction(refit_target, target)
     if compact_calibration is not None:
         return native.exact_likelihood(
-            model, target, phase_fallback=True, compact_calibration=compact_calibration
+            model, target, compact_calibration=compact_calibration
         )
-    return native.exact_likelihood(model, target, phase_fallback=True)
+    return native.exact_likelihood(model, target)
 
 
 def run(
@@ -523,7 +522,6 @@ def run(
     checked_bank=None,
     transformed=False,
     product_kernel=None,
-    allow_shift_fallback=False,
     pilot_factory=None,
     observer=None,
     trace_walkers=False,
@@ -659,8 +657,7 @@ def run(
     and effective calibration frequencies at every refit.
     With binned_reweight=True use mixed search, transformed coordinates,
     a single-precision unit-cube walk, and relative bins at every stage.
-    Use phase-only scores when the local calibration expansion is invalid
-    in both binned and dense evaluations. Refit against dense scores and
+    Refit against dense scores and
     correct 5000 resampled final rows with the same dense target. Read
     result.correction for inference. Set reuse_refit_batch=True to score
     corrections in batches of eight with the refit executable. By default
@@ -694,8 +691,7 @@ def run(
     log likelihood on physical vectors. It must use the requested product
     target if one is selected. By default all stages use the same dense
     target, independent of the fiducial. Exact refits always use the dense
-    likelihood. A finite-shift fallback changes that target and is only
-    intended for explicit comparisons. Search and refit times include JIT.
+    likelihood. Search and refit times include JIT.
     observer(stage_index, name, state) receives synchronized initialization
     scores and walk state before validity checks, even on failed samples.
     With transformed=True the fiducial sets the proposal time origin.
@@ -986,8 +982,6 @@ def run(
         raise ValueError("An observer is required to retain walker traces")
     if type(transformed) is not bool:
         raise ValueError("Expected a boolean coordinate flag")
-    if type(allow_shift_fallback) is not bool:
-        raise ValueError("Expected boolean shift policy")
     if type(binned_reweight) is not bool:
         raise TypeError("Expected a boolean binned reweighting flag")
     if type(reuse_bin_geometry) is not bool or (
@@ -1019,11 +1013,9 @@ def run(
         raise ValueError(
             "A refit executor requires a thread pool and shared refit batch"
         )
-    if exact_kernel is not None and (
-        reuse_refit_batch or allow_shift_fallback or product_kernel is not None
-    ):
+    if exact_kernel is not None and (reuse_refit_batch or product_kernel is not None):
         raise ValueError(
-            "Native exact scores exclude JAX batch reuse, shift fallback and product overrides"
+            "Native exact scores exclude JAX batch reuse and product overrides"
         )
     if waveform_kernel is not None and not (
         isinstance(bin_kernel, str) and bin_kernel.startswith("projected_moments_")
@@ -1058,11 +1050,7 @@ def run(
     if bin_kernel is not None and not binned_reweight:
         raise ValueError("Native bins require binned reweighting")
     if binned_reweight:
-        if (
-            product_kernel is not None
-            or pilot_factory is not None
-            or allow_shift_fallback
-        ):
+        if product_kernel is not None or pilot_factory is not None:
             raise ValueError("Incompatible overrides for binned reweighting")
         mixed_search = transformed = True
     if type(detector_frame) is not bool or type(linear_free) is not bool:
@@ -1115,18 +1103,12 @@ def run(
         waveform_kernel=waveform_kernel,
         fixed_geometry=fixed_geometry,
         reuse_calibration_basis=reuse_calibration_basis,
-        allow_shift_fallback=allow_shift_fallback,
     )
     signature = None
     if reuse_stage_inputs:
         signature = binning._detector_signature(model)
-    if binned_reweight:
-        calibration = model.calibration
-        if calibration is None:
-            raise ValueError("Missing dense calibration")
-        model = replace(model, likelihood=lambda p: calibration(p).phase_fallback())
     exact = (
-        native.exact_likelihood(model, exact_kernel, phase_fallback=binned_reweight)
+        native.exact_likelihood(model, exact_kernel)
         if exact_kernel is not None
         else jax.jit(jax.vmap(model.log_likelihood))
     )
@@ -1265,10 +1247,9 @@ def run(
                 if density_kernels is not None:
                     options["density_kernels"] = density_kernels
                 if walk_kernel is not None:
-                    options["walk_tables"] = walk_tables
-                edges, score = binning.pilot_tables(
-                    model, fid, phase_fallback=True, **options
-                )
+                    # This walk scores with the linear calibration factor.
+                    options.update(walk_tables=walk_tables, full_factor=False)
+                edges, score = binning.pilot_tables(model, fid, **options)
                 if score is None:
                     raise ValueError("No usable binned likelihood")
                 bins = len(edges) - 1
@@ -1477,7 +1458,6 @@ def run(
         search_seconds,
         perf_counter() - start,
         product_kernel,
-        allow_shift_fallback,
         mixed_search,
         transformed,
         correction,

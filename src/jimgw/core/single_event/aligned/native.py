@@ -156,8 +156,8 @@ def transform(chart, kernels, *, with_beams=False):
     return inverse
 
 
-def calibration(sums, sigmas, kernels):
-    """Integrate phase and calibration using independent blocks and a rank-two update."""
+def calibration(sums, sigmas, change, kernels):
+    """Integrate over the calibration in independent blocks, and then over the phase."""
     _validate(kernels)
     if not 1 <= len(sums) <= 3 or sigmas.dtype != jnp.float64:
         raise ValueError("Expected one to three detectors and fp64 sigmas")
@@ -195,14 +195,16 @@ def calibration(sums, sigmas, kernels):
             )
             tables.append(jnp.pad(table, ((0, n - k), (0, n - k))))
             offset += 2 * k
-        out, _ = call(totals, jnp.stack(tables))
-        return likelihood.CalibrationResult(*out[:4], out[4] > 0)
+        out, work = call(totals, jnp.stack(tables))
+        best = work[:, n].reshape(len(rows), 2, n)
+        shift = [best[i, part, :k] for i, k in enumerate(sizes) for part in (0, 1)]
+        return out[0], jnp.concatenate(shift)
 
     @evaluate.defjvp
     def derivative(primals, tangents):
-        return evaluate(*primals), jax.jvp(likelihood.from_sums, primals, tangents)[1]
+        return evaluate(*primals), jax.jvp(likelihood.linear_sums, primals, tangents)[1]
 
-    return evaluate(sums, sigmas)
+    return likelihood.finish(sums, sigmas, change, *evaluate(sums, sigmas))
 
 
 def register_walk(path, backend, *, stage=False):
@@ -455,8 +457,8 @@ def _shared_operands(model, *, local=False, compact_calibration=None):
     return jnp.asarray(common)
 
 
-def exact_likelihood(model, target, *, phase_fallback=False, compact_calibration=None):
-    """Batched fp64 dense scores. Invalid calibration is fatal by default.
+def exact_likelihood(model, target, *, compact_calibration=None):
+    """Batched fp64 dense scores.
 
     Construct one scorer per event. Reuse the registered target to share the
     compiled program across events with the same array shapes and dtypes.
@@ -471,8 +473,6 @@ def exact_likelihood(model, target, *, phase_fallback=False, compact_calibration
         raise ValueError("Expected registered exact likelihood handler")
     if model.band is None:
         raise ValueError("Model lacks frequency band data")
-    if type(phase_fallback) is not bool:
-        raise TypeError("Expected boolean phase fallback")
     local = target.startswith(("aligned_exact_shared_local_cuda_", _LOCAL_ACTIVE))
     shared = (
         local
@@ -519,9 +519,7 @@ def exact_likelihood(model, target, *, phase_fallback=False, compact_calibration
             [weight, *np.asarray(det.tensor).ravel(), *(np.asarray(det.vertex) / C_SI)]
         )
     config = jnp.asarray(cfg, dtype=jnp.float64)
-    meta = jnp.asarray(
-        [s["f_ref"], s["df"], s["phase_c"], float(phase_fallback)], dtype=jnp.float64
-    )
+    meta = jnp.asarray([s["f_ref"], s["df"], s["phase_c"], 0.0], dtype=jnp.float64)
     if powers:
         from ripplegw.waveforms.cbc.native import frequency_powers
 

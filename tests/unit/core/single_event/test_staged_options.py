@@ -73,8 +73,8 @@ def test_select_correction(monkeypatch):
     refit = "aligned_exact_cuda_234"
     calls = []
 
-    def build(m, name, *, phase_fallback):
-        calls.append((m, name, phase_fallback))
+    def build(m, name):
+        calls.append((m, name))
         return object()
 
     monkeypatch.setattr(staged.native, "exact_likelihood", build)
@@ -84,7 +84,7 @@ def test_select_correction(monkeypatch):
     assert staged._correction_scorer(model, control, refit, None) is control
     assert calls == []
     assert staged._correction_scorer(model, control, refit, target) is not control
-    assert calls == [(model, target, True)]
+    assert calls == [(model, target)]
     monkeypatch.setattr(
         staged.fused, "registered_library", lambda n: SimpleNamespace(_handle=n)
     )

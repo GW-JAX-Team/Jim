@@ -43,6 +43,74 @@ LOCAL PhaseStats phase_stats(double x, double y) {
   return {value,a*x,a*y,a+b*x*x,b*x*y,a+b*y*y};
 }
 
+// Exponent a.n + n.S.n / 2 for the unit vector n of the orbital phase.
+struct PhaseForm {
+  double a0, a1, s00, s01, s11;
+
+  LOCAL double value(double c, double s) const {
+    return a0*c+a1*s+.5*(s00*c*c+s11*s*s)+s01*c*s;
+  }
+
+  // The relative error of the trapezoidal rule is 2 exp(-2 (pi / h)^2) for
+  // a spacing of h widths of the narrowest peak. Keep h below 0.89, for an
+  // error of 3e-11. The largest count holds this up to a matched filter
+  // of about 3e5, and 1e-3 up to about 1e6.
+  LOCAL int points() const {
+    const double bound=sqrt(a0*a0+a1*a1)+sqrt((s00-s11)*(s00-s11)+4*s01*s01);
+    int count=32;
+    while (count<4096 && count*double(count)<50*bound) count*=2;
+    return count;
+  }
+
+  // Move from the best point of the rule to the maximum.
+  LOCAL void peak(double angle, double& c, double& s) const {
+    for (int i=0;i<7;++i) {
+      c=cos(angle); s=sin(angle);
+      const double slope=-a0*s+a1*c+(s11-s00)*c*s+s01*(c*c-s*s);
+      const double bend=-a0*c-a1*s+(s11-s00)*(c*c-s*s)-4*s01*c*s;
+      if (!(bend<0)) return;
+      if (i<6) angle-=fmax(-.2,fmin(.2,slope/bend));
+    }
+  }
+};
+
+constexpr double kPhaseTurn=6.2831853071795864769;
+
+// Log of the mean of exp(form) over the circle, and the best unit vector.
+// Lanes of a group share the points and all return the same result.
+template<int Width=1>
+LOCAL double phase_integral(const PhaseForm& f, double& c, double& s, int lane=0,
+                            unsigned mask=0xffffffffu) {
+  const int count=f.points();
+  double top=-INFINITY, best=0;
+  for (int i=lane;i<count;i+=Width) {
+    const double angle=kPhaseTurn*i/count, value=f.value(cos(angle),sin(angle));
+    if (value>top) { top=value; best=angle; }
+  }
+#ifdef __CUDACC__
+  for (int delta=Width/2;delta;delta/=2) {
+    const double other=__shfl_xor_sync(mask,top,delta,Width), at=__shfl_xor_sync(mask,best,delta,Width);
+    if (other>top || (other==top && at<best)) { top=other; best=at; }
+  }
+#endif
+  double sum=0;
+  for (int i=lane;i<count;i+=Width) {
+    const double angle=kPhaseTurn*i/count;
+    sum+=exp(f.value(cos(angle),sin(angle))-top);
+  }
+#ifdef __CUDACC__
+  for (int delta=Width/2;delta;delta/=2) sum+=__shfl_xor_sync(mask,sum,delta,Width);
+#endif
+  f.peak(best,c,s);
+  return top+log(sum/count);
+}
+
+// Change of the log likelihood from the linear to the full calibration
+// factor, given the filter at the best errors and how both sums change.
+LOCAL double factor_change(const double* moved, double re, double im, double power) {
+  return phase_stats(moved[0]+re,moved[1]+im).value-phase_stats(moved[0],moved[1]).value-.5*power;
+}
+
 struct Calibration {
   const double *total, *tables;
   double *out, *work;
@@ -53,19 +121,19 @@ struct Calibration {
 };
 
 struct PhaseReduction {
-  double logdet=0, s00=0, s01=0, s11=0, w0=0, w1=0;
+  double logdet=0, s00=0, s01=0, s11=0, w0=0, w1=0, square=0;
   LOCAL void add(const double* line, int64_t n, int64_t i) {
     const double* rhs=line+n;
     logdet+=log(line[i]);
     s00+=rhs[1]*rhs[1]; s01+=rhs[1]*rhs[2]; s11+=rhs[2]*rhs[2];
-    w0+=rhs[0]*rhs[1]; w1+=rhs[0]*rhs[2];
+    w0+=rhs[0]*rhs[1]; w1+=rhs[0]*rhs[2]; square+=rhs[0]*rhs[0];
   }
 };
 
 // A detector has independent amplitude and phase factors. Each owns n
 // rows of the existing scratch allocation, including its three RHS vectors.
 LOCAL bool factor_component(const double* table, double* a, int64_t n,
-                            bool phase, const PhaseStats& p, PhaseReduction& sums, const double* prior) {
+                            bool phase, PhaseReduction& sums, const double* prior) {
   const int64_t stride=n+3;
   for (int64_t i=0;i<n;++i) {
     const double* d=table+i*(n+5);
@@ -82,9 +150,9 @@ LOCAL bool factor_component(const double* table, double* a, int64_t n,
       } else line[j]=value/a[j*stride+j];
     }
     double* rhs=line+n;
-    rhs[1]=sigma*(phase ? d[1] : d[0]);
-    rhs[2]=sigma*(phase ? -d[0] : d[1]);
-    rhs[0]=rhs[1]*p.x+rhs[2]*p.y-(phase ? 0 : sigma*d[2]);
+    rhs[1]=sigma*(phase ? -d[1] : d[0]);
+    rhs[2]=sigma*(phase ? d[0] : d[1]);
+    rhs[0]=phase ? 0 : -sigma*d[2];
     for (int k=0;k<3;++k) {
       for (int64_t j=start;j<i;++j) rhs[k]-=line[j]*a[j*stride+n+k];
       rhs[k]/=line[i];
@@ -96,23 +164,12 @@ LOCAL bool factor_component(const double* table, double* a, int64_t n,
   return true;
 }
 
-LOCAL bool phase_update(const PhaseStats& p,double s00,double s01,double s11,
-                        double w0,double w1,double& det,double& dx,double& dy) {
-  // Apply the rank-two correction and determinant lemma. The eigenvalues
-  // of H S are real since S is positive semidefinite.
-  const double a=1-p.xx*s00-p.xy*s01, b=-p.xx*s01-p.xy*s11;
-  const double c=-p.xy*s00-p.yy*s01, d=1-p.xy*s01-p.yy*s11;
-  det=a*d-b*c;
-  if (!(a+d>0 && det>0)) return false;
-  const double x=p.xx*w0+p.xy*w1, y=p.xy*w0+p.yy*w1;
-  dx=(d*x-b*y)/det; dy=(a*y-c*x)/det;
-  return true;
-}
-
 // Inputs per node: real/imaginary match, linear power, amplitude and phase
 // sigmas, then its Gram row. Blocks are padded with zero-sigma nodes.
 // Grouped callers supply a whole warp or an aligned eight-lane tile.
-// Only its leader publishes a result, including on the fallback paths.
+// Integrate over the errors for each orbital phase, then over the phase.
+// Only the leader publishes the result, for a factor linear in the errors.
+// The first right-hand side of the workspace returns the best errors.
 template<int Width=32>
 LOCAL void calibrate(Calibration t, int64_t row) {
 #ifdef JIM_GROUPED_WALKS
@@ -140,7 +197,7 @@ LOCAL void calibrate(Calibration t, int64_t row) {
   PhaseReduction sums;
   bool valid=true;
   for (int64_t block=lane;block<blocks;block+=width) {
-    if (!factor_component(data+(block/2)*n*(n+5),work+block*n*stride,n,block%2,p,sums,
+    if (!factor_component(data+(block/2)*n*(n+5),work+block*n*stride,n,block%2,sums,
                           t.local ? t.local+10*block*n : nullptr)) {
       valid=false;
       break;
@@ -159,39 +216,27 @@ LOCAL void calibrate(Calibration t, int64_t row) {
     // Undo the determinant of the map from spline to whitened node space.
     for (int64_t block=0;block<blocks;++block) sums.logdet-=t.local[10*block*n+9];
   }
-  const auto& [logdet,s00,s01,s11,w0,w1]=sums;
-  double det,dx,dy;
-  if (!phase_update(p,s00,s01,s11,w0,w1,det,dx,dy)) return;
-  double quadratic=0, peak=0;
+  const PhaseForm form{z[0]+sums.w0,z[1]+sums.w1,sums.s00,sums.s01,sums.s11};
+  double c,s;
 #ifdef JIM_GROUPED_WALKS
-  // Read every original RHS before any lane reuses it for the solution.
-  if (!lane) {
-    for (int64_t block=0;block<blocks;++block) {
-      for (int64_t i=n-1;i>=0;--i) {
-        const double* rhs=work+(block*n+i)*stride+n;
-        const double v=rhs[0]+rhs[1]*dx+rhs[2]*dy;
-        quadratic+=rhs[0]*v;
-      }
-    }
-  }
-  __syncwarp(mask);
+  const double integral=phase_integral<Width>(form,c,s,lane,mask);
+#else
+  const double integral=phase_integral(form,c,s);
 #endif
+  double peak=0;
   for (int64_t block=lane;block<blocks;block+=width) {
     double* l=work+block*n*stride;
     for (int64_t i=n-1;i>=0;--i) {
       double* line=l+i*stride;
       double* rhs=line+n;
-      double v=rhs[0]+rhs[1]*dx+rhs[2]*dy;
-#ifndef JIM_GROUPED_WALKS
-      quadratic+=rhs[0]*v;
-#endif
+      double v=rhs[0]+rhs[1]*c+rhs[2]*s;
       for (int64_t j=i+1;j<n && (!t.local || j<=i+3);++j) v-=l[j*stride+i]*l[j*stride+n];
       rhs[0]=v/line[i];
       if (!density_finite(rhs[0])) peak=INFINITY;
       if (!t.local) peak=fmax(peak,fabs(rhs[0]));
     }
     if (t.local) {
-      // The three-sigma test is on physical nodes, never spline coefficients.
+      // Report the shift at the physical nodes, never spline coefficients.
       for (int64_t i=0;i<n;++i) {
         const double* map=t.local+10*(block*n+i)+4;
         double shift=0;
@@ -207,10 +252,9 @@ LOCAL void calibrate(Calibration t, int64_t row) {
   if (lane) return;
 #endif
   if (!density_finite(peak)) return;
-  const double correction=.5*quadratic-logdet-.5*log(det);
-  if (!density_finite(correction) || !density_finite(base+correction)) return;
-  out[0]=peak<3 ? base+correction : base;
-  out[2]=correction; out[3]=peak; out[4]=peak<3;
+  const double value=integral+.5*(sums.square-z[2])-sums.logdet;
+  if (!density_finite(value)) return;
+  out[0]=value; out[2]=value-base; out[3]=peak; out[4]=1;
 }
 
 #ifdef __CUDACC__

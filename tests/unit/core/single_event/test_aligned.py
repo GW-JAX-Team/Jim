@@ -58,3 +58,43 @@ def test_conditioned_band():
     np.testing.assert_allclose(recovered, x, rtol=1e-12, atol=1e-14)
     strict = model.log_likelihood
     assert binning.safe_likelihood(strict, lambda _: 0.0) is strict
+
+
+@pytest.mark.parametrize(
+    ("snr", "width", "errors"),
+    [
+        (10, 0.03, (0.0, 0.0)),
+        (50, 0.03, (0.05, 0.04)),
+        (100, 0.03, (0.15, -0.2)),
+        (50, 0.1, (-0.3, 0.4)),
+    ],
+)
+def test_calibration_integral(snr, width, errors):
+    """Compare with a direct numerical integral, also for shifts above three widths."""
+    from scipy.special import i0e
+
+    rng = np.random.default_rng(3)
+    n = 40
+    h = np.exp(1j * np.cumsum(rng.normal(size=n))) * rng.uniform(0.5, 1.5, n)
+    w = snr**2 / np.sum(abs(h) ** 2)
+    a, p = errors
+    offset = 0.7 + 0.1 * np.linspace(-1, 1, n)
+    data = h * (1 + a) * (2 + 1j * p) / (2 - 1j * p) * np.exp(1j * offset)
+    match, power = w * data.conj() * h, w * abs(h) ** 2
+    result = likelihood.calibration_result(
+        [jnp.asarray(match)],
+        [jnp.asarray(power)],
+        [jnp.ones((n, 1))],
+        jnp.full(2, width),
+    )
+    # Integrate over one amplitude and one phase error in units of their widths.
+    x, y = np.meshgrid(
+        np.linspace(-25, 25, 2001), np.linspace(-25, 25, 2001), indexing="ij"
+    )
+    size, phase = 1 + width * x, width * y
+    z = abs(match.sum() * size * (2 + 1j * phase) / (2 - 1j * phase))
+    logs = np.log(i0e(z)) + z - (power.sum() * size**2 + x**2 + y**2) / 2
+    top = logs.max()
+    expected = top + np.log(np.exp(logs - top).sum() * 0.025**2 / (2 * np.pi))
+    assert result.valid
+    np.testing.assert_allclose(result.value, expected, rtol=0, atol=0.2)

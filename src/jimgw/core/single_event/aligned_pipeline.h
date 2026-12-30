@@ -147,35 +147,22 @@ LOCAL void finish_candidates(Pipeline<W>& g,Walk w,int lane) {
   State& s=g.candidate[safe];
   const bool active=slot<W && supported_candidate(s);
   const auto& z=g.sums[safe];
-  PhaseStats phase{};
-  double base=0;
-  if (active) {
-    phase=phase_stats(double(z[0][0])+z[1][0],double(z[0][1])+z[1][1]);
-    base=phase.value-.5*(double(z[0][22])+z[1][22]);
-  }
   const double* prior=w.sigma+component*100;
   LocalFactor& factor=g.factors[safe][component];
   BandSums sums{};
-  const bool ok=active && density_finite(base) &&
-      forward_band(z[component/2],prior,component&1,phase,factor,sums);
+  const bool ok=active && forward_band(z[component/2],prior,component&1,factor,sums);
   const unsigned good=__ballot_sync(0xffffffffu,ok);
-  const double logdet=component_sum(sums.logdet);
+  const double logdet=component_sum(sums.logdet), square=component_sum(sums.square);
   const double xx=component_sum(sums.xx), xy=component_sum(sums.xy), yy=component_sum(sums.yy);
   const double x=component_sum(sums.x), y=component_sum(sums.y);
-  double det=0,dx=0,dy=0;
-  const bool valid=((good>>(4*slot))&15u)==15u &&
-      phase_update(phase,xx,xy,yy,x,y,det,dx,dy);
-  double q=0;
-  double peak=valid ? reverse_band(factor,prior,dx,dy,q) : INFINITY;
-  peak=fmax(peak,__shfl_xor_sync(0xffffffffu,peak,1,4));
-  peak=fmax(peak,__shfl_xor_sync(0xffffffffu,peak,2,4));
-  const double quadratic=component_sum(q);
+  const bool valid=((good>>(4*slot))&15u)==15u;
+  PhaseForm form{};
+  if (valid) form={double(z[0][0])+z[1][0]+x,double(z[0][1])+z[1][1]+y,xx,xy,yy};
+  double c,sn;
+  const double integral=phase_integral<4>(form,c,sn,component);
   if (!active || component!=0) return;
-  double value=base;
-  if (valid && peak<3) {
-    const double adjusted=base+.5*quadratic-logdet-.5*log(det);
-    if (density_finite(adjusted)) value=adjusted;
-  }
+  // This walk keeps the linear calibration factor. The dense weights use the full one.
+  const double value=valid ? integral+.5*(square-(double(z[0][22])+z[1][22]))-logdet : NAN;
   const float score=float(s.x[10]+value+w.box[20]);
   s.score=score;
   s.fatal=!density_finite(score) && !(score<0);

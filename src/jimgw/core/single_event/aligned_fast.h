@@ -68,7 +68,7 @@ struct FastBlockSums {
 };
 
 // -----------------------------------------------------------------------------
-// Float32 chart, detector response, Bessel functions and banded calibration.
+// Float32 chart, detector response and banded calibration.
 // -----------------------------------------------------------------------------
 
 #ifdef __CUDACC__

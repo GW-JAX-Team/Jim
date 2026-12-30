@@ -1,4 +1,4 @@
-"""Independent controls for resampling, phase fallback and rank pairing."""
+"""Independent controls for resampling and rank pairing."""
 
 from dataclasses import replace
 

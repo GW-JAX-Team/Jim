@@ -161,7 +161,6 @@ LOCAL void finish_candidates(Pipeline<W>& g,Walk w,int lane) {
   double c,sn;
   const double integral=phase_integral<4>(form,c,sn,component);
   if (!active || component!=0) return;
-  // This walk keeps the linear calibration factor. The dense weights use the full one.
   const double value=valid ? integral+.5*(square-(double(z[0][22])+z[1][22]))-logdet : NAN;
   const float score=float(s.x[10]+value+w.box[20]);
   s.score=score;

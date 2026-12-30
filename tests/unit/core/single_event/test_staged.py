@@ -1005,15 +1005,12 @@ def test_native_calibration(tmp_path):
         )
     sigma = jnp.linspace(0.01, 0.08, 20)
 
-    def change(errors):
-        return sum(jnp.sum(a**2) + 1j * jnp.sum(p) for a, p in errors) / 9, 0.1
-
     def score(z, kernel):
         sums = [(z / 2, 1.5, *row) for row in rows]
         return (
-            likelihood.from_sums(sums, sigma, change)
+            likelihood.from_sums(sums, sigma)
             if kernel is None
-            else native.calibration(sums, sigma, change, kernel)
+            else native.calibration(sums, sigma, kernel)
         )
 
     z = jnp.asarray(
@@ -1041,7 +1038,7 @@ def test_native_calibration(tmp_path):
                 jnp.zeros((1, 1)),
             )
         ]
-        return native.calibration(sums, jnp.ones(2), lambda _: (0.0, 0.0), kernels)
+        return native.calibration(sums, jnp.ones(2), kernels)
 
     # With no curvature, a linear power shifts one amplitude error and nothing else.
     for shift in (0.0, 2.999, 3.0, 30.0):
@@ -1052,7 +1049,7 @@ def test_native_calibration(tmp_path):
     # The match enters through the phase: a mean of exp(|2 n|^2 / 2) for a unit vector n.
     np.testing.assert_allclose(special(2.0, 0.0).value, 1.0, rtol=1e-12)
     with pytest.raises(ValueError, match="one to three"):
-        native.calibration([], sigmas=sigma, change=change, kernels=kernels)
+        native.calibration([], sigmas=sigma, kernels=kernels)
     with pytest.raises(ValueError, match="registered"):
         score(1j, native.Kernels(kernels.calibration, kernels.chart))
 
@@ -1203,7 +1200,6 @@ def test_whole_walk(tidal, tmp_path, phase_fit):
         np.array([0, 1, 2, 5, 7]),
         bin_kernel=fused.register_bins(*built, project=True),
         density_kernels=kernels,
-        full_factor=False,
         walk_tables=tables,
     )
     lo, hi = np.asarray(bounds).T
@@ -1327,7 +1323,6 @@ def native_guard_inputs(tmp_path_factory):
         np.array([0, 1, 2, 5, 7]),
         bin_kernel=fused.register_bins(*built, project=True),
         density_kernels=native.register(*built),
-        full_factor=False,
         walk_tables=tables,
     )
     lo, hi = np.asarray(bounds).T

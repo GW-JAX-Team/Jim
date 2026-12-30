@@ -54,12 +54,20 @@ struct PhaseForm {
   // The relative error of the trapezoidal rule is 2 exp(-2 (pi / h)^2) for
   // a spacing of h widths of the narrowest peak. Keep h below 0.89, for an
   // error of 3e-11. The largest count holds this up to a matched filter
-  // of about 3e5, and 1e-3 up to about 1e6.
-  LOCAL int points() const {
+  // of about 3e5, and 1e-3 up to about 1e6. The sampling kernels need less
+  // and pass a scale of 20, for an error of 1e-4.
+  LOCAL int points(double scale=50) const {
     const double bound=sqrt(a0*a0+a1*a1)+sqrt((s00-s11)*(s00-s11)+4*s01*s01);
     int count=32;
-    while (count<4096 && count*double(count)<50*bound) count*=2;
+    while (count<4096 && count*double(count)<scale*bound) count*=2;
     return count;
+  }
+
+  // Whether the exponent has one narrow peak close to the angle of (a0, a1).
+  // Then a few points around it can replace the circle.
+  LOCAL bool single() const {
+    const double size=sqrt(a0*a0+a1*a1);
+    return size>50 && 16*((s00-s11)*(s00-s11)+4*s01*s01)<size*size;
   }
 
   // Move from the best point of the rule to the maximum.

@@ -1247,8 +1247,7 @@ def run(
                 if density_kernels is not None:
                     options["density_kernels"] = density_kernels
                 if walk_kernel is not None:
-                    # This walk scores with the linear calibration factor.
-                    options.update(walk_tables=walk_tables, full_factor=False)
+                    options["walk_tables"] = walk_tables
                 edges, score = binning.pilot_tables(model, fid, **options)
                 if score is None:
                     raise ValueError("No usable binned likelihood")

@@ -61,7 +61,7 @@ struct FastResponseF32 {
   float f_plus, f_cross, delay;
 };
 
-// Products of the cosine, sine and constant sides with their solutions.
+// Products of the cosine, sine and constant sides after forward substitution.
 struct FastBlockSums {
   float s00, s01, s11, w0, w1, gg, log_diag;
   bool positive;
@@ -83,22 +83,6 @@ FAST_INLINE bool fast_finite(float x) {
 #else
   return std::isfinite(x);
 #endif
-}
-
-FAST_INLINE float fast_log_i0(float x) {
-  if (x > 12.0f) {
-    const float r = 1.0f / x;
-    const float s =
-        1.0f + r * (0.125f + r * (9.0f / 128.0f + r * (225.0f / 3072.0f + r * (11025.0f / 98304.0f))));
-    return x - 0.5f * logf(kFastTwoPi * x) + logf(s);
-  }
-  const float y = 0.25f * x * x;
-  float term = 1.0f, s = 1.0f;
-  for (int k = 1; k < 40 && term > 1.0e-8f * s; ++k) {
-    term *= y / static_cast<float>(k * k);
-    s += term;
-  }
-  return logf(s);
 }
 
 // Keep the narrow mass interval, angular cuts, Jacobian and spin prior
@@ -260,9 +244,9 @@ struct EdgeGroup {
 // -----------------------------------------------------------------------------
 
 FAST_INLINE FastBlockSums fast_band_solve(const float4 (*sums)[2], const float* prior_row, int part,
-                                          float f_re, float f_im, float f2, float* v, float* w,
-                                          float* xg, float* xv, float* xw) {
-  float g[kFastNodes];
+                                          float f_re, float f_im, float f2, float* xg, float* xv,
+                                          float* xw) {
+  float g[kFastNodes], v[kFastNodes], w[kFastNodes];
   float L[kFastNodes][kFastBand], inv[kFastNodes];
 #pragma unroll
   for (int k = 0; k < kFastNodes; ++k) {
@@ -322,109 +306,76 @@ FAST_INLINE FastBlockSums fast_band_solve(const float4 (*sums)[2], const float* 
     xw[i] = a3 * inv[i];
   }
 #pragma unroll
-  for (int i = kFastNodes - 1; i >= 0; --i) {
-    float a1 = xg[i], a2 = xv[i], a3 = xw[i];
-#pragma unroll
-    for (int k = i + 1; k < kFastNodes && k < i + kFastBand; ++k) {
-      const float lk = L[i][k - i];
-      a1 -= lk * xg[k];
-      a2 -= lk * xv[k];
-      a3 -= lk * xw[k];
-    }
-    xg[i] = a1 * inv[i];
-    xv[i] = a2 * inv[i];
-    xw[i] = a3 * inv[i];
-  }
-#pragma unroll
   for (int k = 0; k < kFastNodes; ++k) {
-    out.s00 += v[k] * xv[k];
-    out.s01 += v[k] * xw[k];
-    out.s11 += w[k] * xw[k];
-    out.w0 += v[k] * xg[k];
-    out.w1 += w[k] * xg[k];
-    out.gg += g[k] * xg[k];
+    out.s00 += xv[k] * xv[k];
+    out.s01 += xv[k] * xw[k];
+    out.s11 += xw[k] * xw[k];
+    out.w0 += xv[k] * xg[k];
+    out.w1 += xw[k] * xg[k];
+    out.gg += xg[k] * xg[k];
   }
   return out;
 }
 
 #ifdef __CUDACC__
-// Single-precision phase_integral, for the same value and best unit vector.
+// Single-precision phase_integral.
 // Every group of width lanes shares the points. An error of 1e-4 is enough
-// here, so the spacing may be 1.4 widths of the narrowest peak.
+// here, so the spacing may be 1.4 widths of the narrowest peak. With a
+// single peak only the points around it count.
 template <int width>
 __device__ __forceinline__ float fast_phase_integral(float a0, float a1, float s00, float s01,
-                                                     float s11, int lane, float& c, float& s) {
-  const float bound = sqrtf(a0 * a0 + a1 * a1) + sqrtf((s00 - s11) * (s00 - s11) + 4.0f * s01 * s01);
-  int count = 32;
-  while (count < 4096 && float(count) * float(count) < 20.0f * bound) count *= 2;
-  float top = -INFINITY, sum = 0.0f;
-  int best = 0;
-  for (int i = lane; i < count; i += width) {
-    float sn, cs;
-    sincosf(kFastTwoPi * i / count, &sn, &cs);
-    const float v = cs * (a0 + 0.5f * s00 * cs + s01 * sn) + sn * (a1 + 0.5f * s11 * sn);
-    if (v > top) {
-      sum = sum * expf(top - v) + 1.0f;
-      top = v;
-      best = i;
-    } else {
-      sum += expf(v - top);
+                                                     float s11, int lane) {
+  const float size = sqrtf(a0 * a0 + a1 * a1);
+  const float skew = sqrtf((s00 - s11) * (s00 - s11) + 4.0f * s01 * s01);
+  const auto value = [&](float cs, float sn) {
+    return cs * (a0 + 0.5f * s00 * cs + s01 * sn) + sn * (a1 + 0.5f * s11 * sn);
+  };
+  const bool local = size > 50.0f && 4.0f * skew < size;
+  float top = -INFINITY, sum = 0.0f, spacing;
+  if (local) {
+    // Newton steps from the angle of (a0, a1) to the peak.
+    float angle = atan2f(a1, a0), bend = 0.0f, c, s;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      sincosf(angle, &s, &c);
+      const float slope = -a0 * s + a1 * c + (s11 - s00) * c * s + s01 * (c * c - s * s);
+      bend = -a0 * c - a1 * s + (s11 - s00) * (c * c - s * s) - 4.0f * s01 * c * s;
+      if (i < 3) angle -= slope / bend;
     }
+    const float step = 1.4f / sqrtf(-bend);
+    top = value(c, s);
+    for (int i = lane; i < 13; i += width) {
+      float sn, cs;
+      sincosf(angle + step * (i - 6), &sn, &cs);
+      sum += expf(value(cs, sn) - top);
+    }
+    spacing = step / kFastTwoPi;
+  } else {
+    int count = 32;
+    while (count < 4096 && float(count) * float(count) < 20.0f * (size + skew)) count *= 2;
+    for (int i = lane; i < count; i += width) {
+      float sn, cs;
+      sincosf(kFastTwoPi * i / count, &sn, &cs);
+      const float v = value(cs, sn);
+      if (v > top) {
+        sum = sum * expf(top - v) + 1.0f;
+        top = v;
+      } else {
+        sum += expf(v - top);
+      }
+    }
+    spacing = 1.0f / count;
   }
+  // The groups of a warp can take different branches but merge together.
 #pragma unroll
   for (int delta = 1; delta < width; delta *= 2) {
     const float other = __shfl_xor_sync(0xffffffffu, top, delta);
     const float part = __shfl_xor_sync(0xffffffffu, sum, delta);
-    const int at = __shfl_xor_sync(0xffffffffu, best, delta);
     const float high = fmaxf(top, other);
     sum = sum * expf(top - high) + part * expf(other - high);
-    if (other > top || (other == top && at < best)) best = at;
     top = high;
   }
-  float angle = kFastTwoPi * best / count;
-  for (int i = 0; i < 5; ++i) {
-    sincosf(angle, &s, &c);
-    const float slope = -a0 * s + a1 * c + (s11 - s00) * c * s + s01 * (c * c - s * s);
-    const float bend = -a0 * c - a1 * s + (s11 - s00) * (c * c - s * s) - 4.0f * s01 * c * s;
-    if (!(bend < 0.0f)) break;
-    if (i < 4) angle -= fmaxf(-0.2f, fminf(0.2f, slope / bend));
-  }
-  return top + logf(sum / count);
-}
-
-// Visit the match and power of every bin that this lane owns.
-template <int EPL, typename Visit>
-__device__ __forceinline__ void fast_lane_bins(const float4* bins_ab, const float4* bins_uv,
-                                               const float2* kept, const float2* values, int epl,
-                                               float dt, int lane, const Visit& visit) {
-  float4 uv = bins_uv[lane];
-  const float2 v0 = (EPL > 0) ? kept[0] : values[lane];
-  float sn, cs;
-  sincosf(v0.y - uv.w * dt, &sn, &cs);
-  float lo_re = v0.x * cs, lo_im = v0.x * sn;
-  const float next_re = __shfl_down_sync(0xffffffffu, lo_re, 1);
-  const float next_im = __shfl_down_sync(0xffffffffu, lo_im, 1);
-  for (int j = 0; j < epl; ++j) {
-    const int place = 32 * j + lane;
-    const float4 ab = bins_ab[place];
-    const float4 ub = uv;
-    float hi_re = next_re, hi_im = next_im;
-    if (j + 1 < epl) {
-      uv = bins_uv[place + 32];
-      const float2 vn = (EPL > 0) ? kept[j + 1 < epl ? j + 1 : 0] : values[place + 32];
-      sincosf(vn.y - uv.w * dt, &sn, &cs);
-      hi_re = vn.x * cs;
-      hi_im = vn.x * sn;
-    }
-    const float b_re = ab.x * lo_re - ab.y * lo_im + ab.z * hi_re - ab.w * hi_im;
-    const float b_im = ab.x * lo_im + ab.y * lo_re + ab.z * hi_im + ab.w * hi_re;
-    const float b_h = ub.x * (lo_re * lo_re + lo_im * lo_im) +
-                      ub.y * (hi_re * hi_re + hi_im * hi_im) +
-                      ub.z * (lo_re * hi_re + lo_im * hi_im);
-    visit(j, place, b_re, b_im, b_h);
-    lo_re = hi_re;
-    lo_im = hi_im;
-  }
+  return top + logf(sum * spacing);
 }
 #endif
 
@@ -881,8 +832,6 @@ __global__ void __launch_bounds__(FastGroup<W, Sites, C>::kThreads)
     }
     __syncthreads();
 
-    // Stage 4 reads the waveform at this lane's edges again.
-    float2 kept[EPL > 0 ? EPL : 1];
     // -------------------------------------------------------------------------
     // Stage 2: One warp per candidate plus one service warp for the queue.
     // -------------------------------------------------------------------------
@@ -902,6 +851,7 @@ __global__ void __launch_bounds__(FastGroup<W, Sites, C>::kThreads)
           float2* values = reinterpret_cast<float2*>(slot_scratch);
           float4* bin_scratch = reinterpret_cast<float4*>(values + cfg.places);
           const int epl = EPL > 0 ? EPL : cfg.epl;
+          float2 kept[EPL > 0 ? EPL : 1];
 
           for (int j = 0; j < epl; ++j) {
             const int place = 32 * j + lane;
@@ -976,8 +926,31 @@ __global__ void __launch_bounds__(FastGroup<W, Sites, C>::kThreads)
             FastWinAcc win;
             if constexpr (WINDOW_FORM) fast_win_zero(win);
 
-            fast_lane_bins<EPL>(bins_ab, bins_uv, kept, values, epl, dt, lane,
-                                [&](int j, int place, float b_re, float b_im, float b_h) {
+            float4 uv = bins_uv[lane];
+            const float2 v0 = (EPL > 0) ? kept[0] : values[lane];
+            float sn, cs;
+            sincosf(v0.y - uv.w * dt, &sn, &cs);
+            float lo_re = v0.x * cs, lo_im = v0.x * sn;
+            const float next_re = __shfl_down_sync(0xffffffffu, lo_re, 1);
+            const float next_im = __shfl_down_sync(0xffffffffu, lo_im, 1);
+
+            for (int j = 0; j < epl; ++j) {
+              const int place = 32 * j + lane;
+              const float4 ab = bins_ab[place];
+              const float4 ub = uv;
+              float hi_re = next_re, hi_im = next_im;
+              if (j + 1 < epl) {
+                uv = bins_uv[place + 32];
+                const float2 vn = (EPL > 0) ? kept[j + 1 < epl ? j + 1 : 0] : values[place + 32];
+                sincosf(vn.y - uv.w * dt, &sn, &cs);
+                hi_re = vn.x * cs;
+                hi_im = vn.x * sn;
+              }
+              const float b_re = ab.x * lo_re - ab.y * lo_im + ab.z * hi_re - ab.w * hi_im;
+              const float b_im = ab.x * lo_im + ab.y * lo_re + ab.z * hi_im + ab.w * hi_re;
+              const float b_h = ub.x * (lo_re * lo_re + lo_im * lo_im) +
+                                ub.y * (hi_re * hi_re + hi_im * hi_im) +
+                                ub.z * (lo_re * hi_re + lo_im * hi_im);
               y_re += b_re;
               y_im += b_im;
               y_h += b_h;
@@ -987,7 +960,9 @@ __global__ void __launch_bounds__(FastGroup<W, Sites, C>::kThreads)
                 bin_scratch[(at_once > 1 ? d * cfg.places : 0) + lane * epl + j] =
                     make_float4(b_re, b_im, b_h, 0.0f);
               }
-            });
+              lo_re = hi_re;
+              lo_im = hi_im;
+            }
             z_re += f_re * y_re - f_im * y_im;
             z_im += f_re * y_im + f_im * y_re;
             h_tot += f2 * y_h;
@@ -1035,12 +1010,12 @@ __global__ void __launch_bounds__(FastGroup<W, Sites, C>::kThreads)
       const float4 z = mine ? g.sums[slot] : make_float4(0, 0, 0, 0);
       const bool active = mine && blk < blocks && (z.w != 0.0f);
       const float* prior_blk = prior_all + (blk < blocks ? blk * 100 : 0);
-      float v[kFastNodes], w[kFastNodes], xg[kFastNodes], xv[kFastNodes], xw[kFastNodes];
+      float xg[kFastNodes], xv[kFastNodes], xw[kFastNodes];
       FastBlockSums bs = {0, 0, 0, 0, 0, 0, 0, true};
       if (active) {
         const float4 f = g.factor[slot][blk >> 1];
-        bs = fast_band_solve(g.local[slot][blk >> 1], prior_blk, blk & 1, f.x, f.y, f.z, v, w, xg,
-                             xv, xw);
+        bs = fast_band_solve(g.local[slot][blk >> 1], prior_blk, blk & 1, f.x, f.y, f.z, xg, xv,
+                             xw);
       }
       const unsigned pos_mask = __ballot_sync(0xffffffffu, active && bs.positive);
       constexpr unsigned required = (1u << blocks) - 1;
@@ -1054,111 +1029,21 @@ __global__ void __launch_bounds__(FastGroup<W, Sites, C>::kThreads)
       const float log_diag = fast_block_sum<width>(bs.log_diag);
       // Sum -logdet(mapping) across the active blocks (stored at prior_blk[9]).
       const float neg_log_map = fast_block_sum<width>(active ? -prior_blk[9] : 0.0f);
-      float c, s;
-      const float integral =
-          fast_phase_integral<width>(z.x + w0, z.y + w1, s00, s01, s11, blk, c, s);
-      // Best errors as spline coefficients, and the filter there.
-      float move_re = 0.0f, move_im = 0.0f;
-      if (active) {
-#pragma unroll
-        for (int k = 0; k < kFastNodes; ++k) {
-          const float x = xg[k] + xv[k] * c + xw[k] * s;
-          move_re += v[k] * x;
-          move_im += w[k] * x;
-          xg[k] = x;
-        }
-      }
-      move_re = fast_block_sum<width>(move_re);
-      move_im = fast_block_sum<width>(move_im);
-      // Finish all reads of the sums before they are replaced.
-      __syncwarp();
-      if (active) {
-#pragma unroll
-        for (int k = 0; k < kFastNodes; ++k) {
-          float4& node = g.local[slot][blk >> 1][k][0];
-          if (blk & 1) node.y = xg[k];
-          else node.x = xg[k];
-        }
-        if (blk == 0) {
-          const float value = integral + 0.5f * (gg - z.z) - (log_diag + neg_log_map);
-          g.sums[slot] = make_float4(z.x + move_re, z.y + move_im, all_pos ? value : NAN, 1.0f);
-        }
-      }
-    }
-    __syncthreads();
+      const float integral = fast_phase_integral<width>(z.x + w0, z.y + w1, s00, s01, s11, blk);
 
-    // -------------------------------------------------------------------------
-    // Stage 4: Each candidate's warp visits its bins again. It replaces the
-    // linear calibration factor with the full one at the best errors.
-    // -------------------------------------------------------------------------
-    if (warp < slots) {
-      const int slot = warp;
-      const bool mine = g.has[slot] != 0;
-      float score = -INFINITY;
-      if constexpr (Full) {
-        // fast_pair_commit reads just the selected successor's score.
-        if (mine && g.pt[slot].inside < 0) score = NAN;
-      }
-      if (mine && g.sums[slot].w != 0.0f) {
-        const FastPointF32& x = g.pt[slot];
-        const float2* values = reinterpret_cast<const float2*>(scratch_base + slot * slot_floats);
-        const int epl = EPL > 0 ? EPL : cfg.epl;
-        float z_re = 0.0f, z_im = 0.0f, h_tot = 0.0f;
-        for (int d = 0; d < Sites; ++d) {
-          const float4 f = g.factor[slot][d];
-          const float dt = (x.p[7] + g.resp[slot][d].delay) - cfg.t_fid[d];
-          const float4* sd = data_all + d * site_stride;
-          const float4* weights = sd + 2 * cfg.places;
-          const auto& nodes = g.local[slot][d];
-          int first = 0;
-          if constexpr (WINDOW_FORM) first = __float2int_rz(sd[4 * cfg.places + lane].x);
-          float y_re = 0.0f, y_im = 0.0f, y_h = 0.0f;
-          fast_lane_bins<EPL>(sd, sd + cfg.places, kept, values, epl, dt, lane,
-                              [&](int j, int place, float b_re, float b_im, float b_h) {
-            float a = 0.0f, p = 0.0f;
-            if constexpr (WINDOW_FORM) {
-              const float4 wa = weights[2 * place], wb = weights[2 * place + 1];
-              const float w[6] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y};
-#pragma unroll
-              for (int i = 0; i < kFastWindow; ++i) {
-                const int k = first + i;
-                if (k < 0 || k >= kFastNodes) continue;
-                a = fmaf(w[i], nodes[k][0].x, a);
-                p = fmaf(w[i], nodes[k][0].y, p);
-              }
-            } else {
-              const int b = lane * epl + j;
-#pragma unroll
-              for (int k = 0; k < kFastNodes; ++k) {
-                const float w = weights[k * cfg.places + b].x;
-                a = fmaf(w, nodes[k][0].x, a);
-                p = fmaf(w, nodes[k][0].y, p);
-              }
-            }
-            // p (2ia - p) / (2 - ip)
-            const float scale = p / (4.0f + p * p);
-            const float k_re = -2.0f * p * (1.0f + a) * scale, k_im = (4.0f * a - p * p) * scale;
-            y_re += b_re * k_re - b_im * k_im;
-            y_im += b_re * k_im + b_im * k_re;
-            y_h -= b_h * p * p;
-          });
-          z_re += f.x * y_re - f.y * y_im;
-          z_im += f.x * y_im + f.y * y_re;
-          h_tot += f.z * y_h;
-        }
-        z_re = fast_warp_sum(z_re);
-        z_im = fast_warp_sum(z_im);
-        h_tot = fast_warp_sum(h_tot);
-        if (lane == 0) {
-          const float4 z = g.sums[slot];
-          const float re = z.x + z_re, im = z.y + z_im;
-          const float change = fast_log_i0(sqrtf(re * re + im * im)) -
-                               fast_log_i0(sqrtf(z.x * z.x + z.y * z.y)) - 0.5f * h_tot;
-          score = z.z + change + x.log_prior + cfg.box_log_vol;
-        }
-      }
-      if (lane == 0) {
+      // Finish all reads of sums before the leader repurposes its first word.
+      if constexpr (C == 3) __syncwarp();
+      if (blk == 0 && slot < slots) {
         if (mine) {
+          float score = -INFINITY;
+          if constexpr (Full) {
+            // fast_pair_commit reads just the selected successor's score.
+            if (g.pt[slot].inside < 0) score = NAN;
+          }
+          if (active) {
+            const float value = integral + 0.5f * (gg - z.z) - (log_diag + neg_log_map);
+            score = all_pos ? value + g.pt[slot].log_prior + cfg.box_log_vol : NAN;
+          }
           if constexpr (C == 3) {
             g.sums[slot].x = score;
           } else {
@@ -1181,8 +1066,7 @@ __global__ void __launch_bounds__(FastGroup<W, Sites, C>::kThreads)
             g.done[slot] = g.move_of[slot] + 1;
           }
         }
-        if constexpr (C == 1)
-          fast_propose(g, int(walk.steps), first_row + slot < walk.rows, slot);
+        if constexpr (C == 1) fast_propose(g, int(walk.steps), llive, lw);
       }
     }
     if constexpr (C == 3) {

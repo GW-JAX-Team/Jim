@@ -360,18 +360,18 @@ The likelihood integrates over the calibration errors first and over
 the orbital phase second. With a calibration factor linear in the
 errors, the log likelihood at a fixed phase is a parabola in them, so
 the first integral is exact and has no limit on the size of the errors.
-The phase integral then uses evenly spaced points. The result is
-corrected for the full calibration factor at the best errors. Up to
-4,096 points are used, which is accurate for a matched filter up to
-about 1e6.
+The phase integral then uses evenly spaced points, up to 4,096, which
+is accurate for a matched filter up to about 1e6. The dense likelihood
+then corrects the result for the full calibration factor at the best
+errors. The binned likelihoods that guide the sampling keep the linear
+factor, and the final dense weights apply the full one.
 
 The native calculation factors the amplitude and phase blocks for each
 detector.
 Different spline sizes use zero padding. The native handlers operate
 in double precision and use the portable expressions for derivatives.
 Dense refits and posterior correction remain portable. The binned
-mode requires usable bins. The double-precision walk keeps the linear
-calibration factor, and the dense weights apply the full one. To run the portable binned control, omit all
+mode requires usable bins. To run the portable binned control, omit all
 kernel arguments. Also omit `binned_reweight` for the default dense sampler.
 
 ### One kernel per constrained walk

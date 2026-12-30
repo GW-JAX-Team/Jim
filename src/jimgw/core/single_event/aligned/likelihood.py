@@ -344,14 +344,16 @@ def _phase_integral(offset, first, second):
     return value, angle
 
 
-def from_sums(sums, sigmas, change):
-    """Integrate over calibration and phase with the full calibration factor.
+def from_sums(sums, sigmas, change=None):
+    """Integrate over calibration and phase, given the sums over the frequencies.
 
-    The function change returns what the full factor adds to the total filter
-    and power of the linear one, given the errors of each detector. It enters
-    at the best calibration.
+    Without the function change this is for a factor linear in the errors,
+    as in the binned likelihoods that guide the sampling. The function
+    returns what the full factor adds to the total filter and power of the
+    linear one, given the errors of each detector. It enters at the best
+    calibration. The dense likelihood uses it.
     """
-    return finish(sums, sigmas, change, *linear_sums(sums, sigmas))
+    return finish(sums, sigmas, *linear_sums(sums, sigmas), change)
 
 
 def linear_sums(sums, sigmas):
@@ -389,7 +391,7 @@ def linear_sums(sums, sigmas):
     return value, shift
 
 
-def finish(sums, sigmas, change, value, shift):
+def finish(sums, sigmas, value, shift, change=None):
     """Correct the integral of the linear factor at the best errors, in prior widths."""
     errors = shift * sigmas
     parts = []
@@ -402,9 +404,10 @@ def finish(sums, sigmas, change, value, shift):
         parts.append((size, phase))
         moved = moved + dz @ (size + 1j * phase)
         start = stop
-    extra, extra_power = change(parts)
     base = _filter(total) - power / 2
-    value = value + _filter(moved + extra) - _filter(moved) - extra_power / 2
+    if change is not None:
+        extra, extra_power = change(parts)
+        value = value + _filter(moved + extra) - _filter(moved) - extra_power / 2
     peak = jnp.max(jnp.abs(shift))
     valid = jnp.isfinite(value) & jnp.isfinite(peak) & jnp.isfinite(base)
     value = jnp.where(valid, value, jnp.nan)

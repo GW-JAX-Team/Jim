@@ -156,7 +156,7 @@ def transform(chart, kernels, *, with_beams=False):
     return inverse
 
 
-def calibration(sums, sigmas, change, kernels):
+def calibration(sums, sigmas, kernels):
     """Integrate over the calibration in independent blocks, and then over the phase."""
     _validate(kernels)
     if not 1 <= len(sums) <= 3 or sigmas.dtype != jnp.float64:
@@ -204,7 +204,7 @@ def calibration(sums, sigmas, change, kernels):
     def derivative(primals, tangents):
         return evaluate(*primals), jax.jvp(likelihood.linear_sums, primals, tangents)[1]
 
-    return likelihood.finish(sums, sigmas, change, *evaluate(sums, sigmas))
+    return likelihood.finish(sums, sigmas, *evaluate(sums, sigmas))
 
 
 def register_walk(path, backend, *, stage=False):

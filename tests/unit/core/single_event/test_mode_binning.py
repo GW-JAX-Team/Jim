@@ -304,16 +304,27 @@ def test_inputs_that_are_refused(noise, change, message):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("averaged", [False, True])
-def test_compiled_kernel_matches_the_portable_code(network, averaged):
-    """Both versions agree for each point of a batch, for a single point and for a fixed parameter."""
+@pytest.mark.parametrize(
+    ("averaged", "fixed"),
+    [
+        # A function of its own parameter must be applied once.
+        (False, {"ra": lambda p: p["ra"] + 0.1}),
+        # A function can read a parameter that the waveform does not have.
+        (True, {"dec": lambda p: p["other"], "psi": TRUTH["psi"]}),
+    ],
+    ids=["sampled", "averaged"],
+)
+def test_compiled_kernel_matches_the_portable_code(network, averaged, fixed):
+    """Both versions agree for a batch, for a single point and with fixed parameters."""
     detectors, waveform = network
-    fixed = {"dec": TRUTH["dec"]}
+    reference = {**REFERENCE, "other": REFERENCE["dec"]}
+    if "ra" in fixed:
+        reference["ra"] -= 0.1
     portable, compiled = (
         ModeBinnedTransientLikelihoodFD(
             detectors,
             waveform,
-            reference_parameters=REFERENCE,
+            reference_parameters=reference,
             fixed_parameters=fixed,
             f_min=F_MIN,
             f_max=F_MAX,
@@ -324,9 +335,11 @@ def test_compiled_kernel_matches_the_portable_code(network, averaged):
         for choice in (False, True)
     )
     points = near_the_truth(11, seed=2)
-    del points["dec"]
     if averaged:
-        del points["phase_c"]
+        points["other"] = points.pop("dec")
+        del points["phase_c"], points["psi"]
+    else:
+        points["ra"] = points["ra"] - 0.1
     # No waveform at a distance of zero, so neither version has a finite value there.
     points["d_L"][5] = 0.0
     expected = np.asarray(jax.lax.map(portable.evaluate, points))

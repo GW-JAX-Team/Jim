@@ -341,7 +341,11 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         """Return the compiled version of the likelihood."""
 
         def named(point: Float[Array, " n_parameters"]) -> dict[str, FloatLike]:
-            return self.prepare_parameters(dict(zip(_PARAMETERS, point, strict=True)))
+            # The fixed parameters are already applied to the point.
+            params: dict[str, FloatLike] = dict(zip(_PARAMETERS, point, strict=True))
+            if self.phase_marginalization:
+                params["phase_c"] = 0.0
+            return params
 
         def binary(point: Float[Array, " n_parameters"]) -> tuple[FloatLike, ...]:
             params = named(point)

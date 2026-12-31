@@ -303,6 +303,59 @@ def test_inputs_that_are_refused(noise, change, message):
         ModeBinnedTransientLikelihoodFD(**arguments)
 
 
+@pytest.mark.slow
+@pytest.mark.parametrize("averaged", [False, True])
+def test_compiled_kernel_matches_the_portable_code(network, averaged):
+    """Both versions agree for each point of a batch, for a single point and for a fixed parameter."""
+    detectors, waveform = network
+    fixed = {"dec": TRUTH["dec"]}
+    portable, compiled = (
+        ModeBinnedTransientLikelihoodFD(
+            detectors,
+            waveform,
+            reference_parameters=REFERENCE,
+            fixed_parameters=fixed,
+            f_min=F_MIN,
+            f_max=F_MAX,
+            phase_marginalization=averaged,
+            n_phases=PHASES,
+            compiled=choice,
+        )
+        for choice in (False, True)
+    )
+    points = near_the_truth(11, seed=2)
+    del points["dec"]
+    if averaged:
+        del points["phase_c"]
+    # No waveform at a distance of zero, so neither version has a finite value there.
+    points["d_L"][5] = 0.0
+    expected = np.asarray(jax.lax.map(portable.evaluate, points))
+    found = np.asarray(jax.jit(jax.vmap(compiled.evaluate))(points))
+    assert not np.isfinite(expected[5]) and not np.isfinite(found[5])
+    good = np.arange(11) != 5
+    assert expected[good].max() > 50
+    np.testing.assert_allclose(found[good], expected[good], rtol=0.0, atol=1e-3)
+    single = compiled.evaluate({k: v[3] for k, v in points.items()})
+    # The points of a batch share the nodes of the interpolation, so this is not exact.
+    np.testing.assert_allclose(single, found[3], rtol=0.0, atol=1e-4)
+
+
+def test_compiled_kernel_needs_a_cpu_and_double_precision(noise, monkeypatch):
+    """The other platforms are refused before anything is built."""
+    detectors, waveform = noise
+
+    def build():
+        ModeBinnedTransientLikelihoodFD(
+            detectors, waveform, reference_parameters=REFERENCE, compiled=True
+        )
+
+    with jax.enable_x64(False), pytest.raises(ValueError, match="double precision"):
+        build()
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    with pytest.raises(ValueError, match="needs the CPU backend of JAX, not 'gpu'"):
+        build()
+
+
 @pytest.mark.parametrize("bin_edges", [[30.0], [30.0, 2000.0]])
 def test_refused_bin_edges_leave_the_detectors_as_they_were(bin_edges):
     """The data can still be changed after bin edges are refused."""

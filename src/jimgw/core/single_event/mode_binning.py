@@ -1,7 +1,7 @@
 """Relative binning of IMRPhenomXPHM, one co-precessing mode at a time."""
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple, Optional
 
 import jax
@@ -13,11 +13,13 @@ from ripplegw.interfaces import Waveform
 from ripplegw.waveforms.cbc.IMRPhenomX.IMRPhenomXPHM import (
     MODES,
     IMRPhenomXPHM,
+    _all_precession_angles,
     _coprecessing_modes,
     _twist_modes,
     apply_polarization_rotation,
 )
 
+from jimgw.core.single_event import mode_binning_native as native
 from jimgw.core.single_event.detector import GroundBased2G
 from jimgw.core.single_event.likelihood import (
     HeterodynedTransientLikelihoodFD,
@@ -104,6 +106,12 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             the closest frequency of the data. The first and the last frequency are always edges.
         phase_marginalization: Whether to average over the reference phase.
         n_phases: Number of phases of the average.
+        compiled: Whether to evaluate the likelihood with a compiled CPU kernel. It is generated
+            from the same functions, except that it interpolates the slow parts of the precession
+            angles. Points evaluated together share the choice of the nodes, so a value can
+            change with the rest of its batch, by less than the error of the interpolation. The
+            C++ compiler ``c++`` is needed, building takes about a minute, and the likelihood
+            then has no gradient. The waveform cache does not use the kernel.
     """
 
     def __init__(
@@ -119,7 +127,10 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         bin_edges: Optional[Sequence[float]] = None,
         phase_marginalization: bool = False,
         n_phases: int = 1024,
+        compiled: bool = False,
     ) -> None:
+        if compiled:
+            native.check_platform()
         if not isinstance(waveform, IMRPhenomXPHM):
             raise TypeError(
                 f"ModeBinnedTransientLikelihoodFD needs IMRPhenomXPHM, got {waveform!r}."
@@ -171,6 +182,7 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         angles = 2 * np.pi * np.arange(n_phases) / n_phases
         self._turns = jnp.exp(1j * np.arange(1, _ORDERS.max() + 1)[:, None] * angles)
         self._summaries = self._summarize(detectors)
+        self._kernel = self._build_kernel() if compiled else None
         logger.info("Built mode-by-mode binning with %d bins", self.n_bins)
 
     @property
@@ -325,12 +337,46 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
     # Evaluation
     # ------------------------------------------------------------------
 
-    def _mode_waveform(
-        self, frequencies: Float[Array, " n_freq"], params: Mapping[str, FloatLike]
-    ) -> ModeWaveform:
-        """Return the co-precessing modes and their twist into the sky frame."""
+    def _build_kernel(self) -> Callable[[Mapping[str, FloatLike]], FloatScalar]:
+        """Return the compiled version of the likelihood."""
+
+        def named(point: Float[Array, " n_parameters"]) -> dict[str, FloatLike]:
+            return self.prepare_parameters(dict(zip(_PARAMETERS, point, strict=True)))
+
+        def binary(point: Float[Array, " n_parameters"]) -> tuple[FloatLike, ...]:
+            params = named(point)
+            return (*self._binary(params), params["phase_c"], params["iota"])
+
+        def strain(
+            point: Float[Array, " n_parameters"],
+            frequency: FloatScalar,
+            angles: Callable,
+        ) -> tuple[Array, ...]:
+            params, frequencies = named(point), frequency[None]
+            waveform = self._mode_waveform(frequencies, params, angles)
+            sky = {"p": waveform.plus, "c": waveform.cross}
+            values = [
+                waveform.modes * detector.fd_response(frequencies, sky, params)
+                for detector in self.detectors
+            ]
+            return tuple(jnp.stack([x.real, x.imag], axis=1).ravel() for x in values)
+
+        name = native.build(strain, binary, len(_PARAMETERS), self._f_ref)
+        # Without the average, the kernel takes the one phase that turns nothing.
+        turns = self._turns if self.phase_marginalization else jnp.ones((4, 1), complex)
+        tables = native.tables(self.freq_grid, self._summaries, turns)
+
+        def evaluate(params: Mapping[str, FloatLike]) -> FloatScalar:
+            point = jnp.stack([jnp.asarray(params[k], float) for k in _PARAMETERS])
+            return native.evaluate(name, point, *tables)
+
+        return evaluate
+
+    @staticmethod
+    def _binary(params: Mapping[str, FloatLike]) -> tuple[FloatLike, ...]:
+        """Return the masses and the spin components in the order of ripple."""
         m1, m2 = Mc_eta_to_ms(jnp.array([params["M_c"], params["eta"]]))
-        binary = (
+        return (
             m1,
             m2,
             params["s1_x"],
@@ -340,6 +386,15 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             params["s2_y"],
             params["s2_z"],
         )
+
+    def _mode_waveform(
+        self,
+        frequencies: Float[Array, " n_freq"],
+        params: Mapping[str, FloatLike],
+        precession_angles: Callable = _all_precession_angles,
+    ) -> ModeWaveform:
+        """Return the co-precessing modes and their twist into the sky frame."""
+        binary = self._binary(params)
         mf, modes = _coprecessing_modes(
             *binary, params["d_L"], frequencies, self._f_ref
         )
@@ -350,11 +405,14 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             params["iota"],
             self._f_ref,
             jnp.ones_like(modes),
+            precession_angles,
         )
         plus, cross = apply_polarization_rotation(angle, plus, cross)
         return ModeWaveform(modes, plus.T, cross.T)
 
     def _evaluate(self, params: Mapping[str, FloatLike]) -> FloatScalar:
+        if self._kernel is not None:
+            return self._kernel(params)
         return self._from_modes(params, self._mode_waveform(self.freq_grid, params))
 
     def _generate_waveform(self, params: Mapping[str, FloatLike]) -> ModeWaveform:

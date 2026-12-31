@@ -240,6 +240,10 @@ likelihood = ModeBinnedTransientLikelihoodFD(
   With Cartesian spins, the prior must not change when both in-plane spins turn by the same angle.
   A box in `s1_x` and `s1_y` is not such a prior.
 - **Detectors:** the response must not depend on the frequency, so `earth_rotation` and `finite_arm_length` must be off.
+- **Compiled kernel:** `compiled=True` evaluates the same likelihood with C++ code that is generated for the given detectors, and it uses all cores for a batch of points.
+  It needs a CPU, double precision and the C++ compiler `c++`, and building it takes about a minute.
+  The slow parts of the precession angles are interpolated, so the values differ slightly from those of the portable code, and slightly with the other points of the batch.
+  The compiled likelihood has no gradient.
 
 ### MultibandedTransientLikelihoodFD
 

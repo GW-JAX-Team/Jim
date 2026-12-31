@@ -107,15 +107,7 @@ class Jim:
                 self.likelihood_parameter_names
             )
         if isinstance(likelihood, SingleEventLikelihood):
-            self.marginalized_parameter_names = tuple(
-                parameter_name
-                for flag_name, parameter_name in (
-                    ("time_marginalization", "t_c"),
-                    ("phase_marginalization", "phase_c"),
-                    ("distance_marginalization", "d_L"),
-                )
-                if getattr(likelihood, flag_name, False)
-            )
+            self.marginalized_parameter_names = likelihood.marginalized_parameter_names
         else:
             self.marginalized_parameter_names = ()
 
@@ -205,7 +197,7 @@ class Jim:
             ValueError: If any transform (sample or likelihood) produces a parameter
                 that already exists in the current parameter space but is not consumed
                 by that same transform; if prior parameters overlap with fixed
-                parameters; if analytically marginalized parameters appear in the
+                parameters; if marginalized parameters appear in the
                 prior, sampling, or likelihood parameter spaces; if prior parameters
                 are not consumed by the likelihood; or if the likelihood requires
                 parameters not provided by the prior or fixed_parameters.
@@ -291,16 +283,24 @@ class Jim:
                 consumed |= {"ra", "dec", "psi", "t_c"}
                 consumed -= marginalized_names
 
-                provided = set(self.likelihood_parameter_names)
-                if likelihood.fixed_parameters:
-                    provided |= set(likelihood.fixed_parameters.keys())
+                fixed = set(likelihood.fixed_parameters or {})
+                provided = set(self.likelihood_parameter_names) | fixed
 
-                unused = provided - consumed
+                # Trace the consumed names back through the likelihood transforms.
+                needed = consumed - fixed
+                for transform in reversed(likelihood_transforms):
+                    inputs, outputs = transform.name_mapping
+                    if needed & set(outputs):
+                        needed = (needed - set(outputs)) | set(inputs)
+                        needed |= set(getattr(transform, "conditional_names", ()))
+                unused = sorted(
+                    (set(self.prior_parameter_names) - needed) | (fixed - consumed)
+                )
                 if unused:
                     raise ValueError(
-                        f"Prior defines parameter(s) {sorted(unused)} that are not "
-                        "consumed by the likelihood. Remove them from the prior or "
-                        "add appropriate likelihood_transforms."
+                        f"Parameter(s) {unused} in the prior or fixed_parameters are "
+                        f"not consumed by the likelihood, which uses {sorted(consumed)}. "
+                        "Remove them or add appropriate likelihood_transforms."
                     )
                 missing = consumed - provided
                 if missing:

@@ -107,6 +107,19 @@ def test_sampler_configuration_floats_must_be_finite(config_cls, field, kwargs, 
         config_cls.model_validate({**kwargs, field: value})
 
 
+@pytest.mark.parametrize(
+    ("config_cls", "field", "value"),
+    [
+        (FlowMCParallelTemperingConfig, "n_temperatures", 1),
+        (FlowMCParallelTemperingConfig, "max_temperature", 0.5),
+        (FlowMCConfig, "n_max_examples", 1),
+    ],
+)
+def test_flowmc_configuration_lower_bounds(config_cls, field, value):
+    with pytest.raises(ValidationError, match=field):
+        config_cls.model_validate({field: value})
+
+
 @pytest.mark.parametrize("value", [True, 2.0, "2", 0, -1])
 def test_flowmc_hidden_units_require_positive_integers(value):
     with pytest.raises(ValidationError, match="rq_spline_hidden_units"):

@@ -15,6 +15,11 @@ from jimgw.core.single_event.likelihood import (
     MultibandedTransientLikelihoodFD,
     TransientLikelihoodFD,
 )
+from jimgw.core.single_event.marginalization import (
+    DistanceMarginalization,
+    PhaseMarginalization,
+    TimeMarginalization,
+)
 from jimgw.core.single_event.waveform import RippleIMRPhenomD
 
 FIXTURES_DIR = Path(__file__).parent.parent.parent / "fixtures"
@@ -62,11 +67,7 @@ def build(config, ifos, prior=None):
 def test_the_default_is_the_plain_transient_likelihood(detectors):
     likelihood = build({}, detectors)
     assert type(likelihood) is TransientLikelihoodFD
-    assert not (
-        likelihood.phase_marginalization
-        or likelihood.time_marginalization
-        or likelihood.distance_marginalization
-    )
+    assert likelihood.marginalization.components == ()
 
 
 def test_marginalizations_are_passed_on(detectors):
@@ -77,9 +78,10 @@ def test_marginalizations_are_passed_on(detectors):
         },
         detectors,
     )
-    assert likelihood.phase_marginalization
-    assert likelihood.time_marginalization
-    assert likelihood.tc_range == (-0.05, 0.1)
+    time, phase = likelihood.marginalization.components
+    assert isinstance(phase, PhaseMarginalization)
+    assert isinstance(time, TimeMarginalization)
+    assert time.tc_range == (-0.05, 0.1)
 
 
 def test_the_distance_prior_is_passed_on(detectors):
@@ -94,8 +96,9 @@ def test_the_distance_prior_is_passed_on(detectors):
         },
         detectors,
     )
-    assert likelihood.distance_marginalization
-    assert len(likelihood.log_weights) == 50
+    (distance,) = likelihood.marginalization.components
+    assert isinstance(distance, DistanceMarginalization)
+    assert len(distance._log_weights) == 50
 
 
 @pytest.mark.slow
@@ -125,6 +128,35 @@ def test_the_heterodyne_likelihood_uses_the_provided_reference(detectors):
     assert float(likelihood.evaluate(REFERENCE_PARAMETERS)) == float(
         direct.evaluate(REFERENCE_PARAMETERS)
     )
+
+
+def test_the_reference_search_covers_the_marginalized_parameters(
+    detectors, monkeypatch
+):
+    searched = []
+
+    def search(self, prior, **kwargs):
+        searched.extend(prior.parameter_names)
+        return REFERENCE_PARAMETERS
+
+    monkeypatch.setattr(HeterodynedTransientLikelihoodFD, "maximize_likelihood", search)
+    prior = CombinePrior([UniformPrior(20.0, 40.0, ["M_c"])])
+    likelihood = build(
+        {
+            "heterodyne": {"n_bins": 64},
+            "phase_marginalization": True,
+            "distance_marginalization": {
+                "distance_prior": {
+                    "d_L": {"type": "uniform", "min": 100.0, "max": 800.0}
+                }
+            },
+        },
+        detectors,
+        prior,
+    )
+    assert searched == ["M_c", "phase_c", "d_L"]
+    assert likelihood.marginalized_parameter_names == ("d_L", "phase_c")
+    assert prior.parameter_names == ("M_c",)
 
 
 class TestMultibandTimeWindowFromTheDetectorTimePrior:

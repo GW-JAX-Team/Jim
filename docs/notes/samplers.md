@@ -10,7 +10,7 @@ A block that only changes the projection onto the detectors reuses the cache.
 When the waveform model supports analytic distance scaling, the luminosity distance is factored out of the waveform, so a `d_L` block reuses the cache.
 Otherwise a `d_L` block refreshes it like any other waveform parameter.
 
-The likelihood decides which parameters the waveform depends on after the sample transforms, the likelihood transforms, the fixed parameters and the analytic marginalisation have been applied.
+The likelihood decides which parameters the waveform depends on after the sample transforms, the likelihood transforms, the fixed parameters and the marginalisation have been applied.
 
 ## SMC mutation
 

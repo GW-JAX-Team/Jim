@@ -5,11 +5,11 @@ All likelihood classes are tested:
     Jim class                                              bilby equivalent
     ─────────────────────────────────────────────────────  ────────────────────────────────────────────────────────────
     TransientLikelihoodFD                                  GravitationalWaveTransient (no marginalization)
-    TransientLikelihoodFD(phase_marginalization=True)      GravitationalWaveTransient (phase_marginalization=True)
-    TransientLikelihoodFD(time_marginalization={})         GravitationalWaveTransient (time_marginalization=True)
-    TransientLikelihoodFD(distance_marginalization={...})  GravitationalWaveTransient (distance_marginalization=True)
+    TransientLikelihoodFD([PhaseMarginalization()])        GravitationalWaveTransient (phase_marginalization=True)
+    TransientLikelihoodFD([TimeMarginalization()])         GravitationalWaveTransient (time quadrature)
+    TransientLikelihoodFD([DistanceMarginalization(...)])  GravitationalWaveTransient (distance_marginalization=True)
     TransientLikelihoodFD(phase+distance marg)             GravitationalWaveTransient (phase+distance marginalization)
-    TransientLikelihoodFD(time+phase marg)                 GravitationalWaveTransient (time+phase marginalization)
+    TransientLikelihoodFD(time+phase marg)                 GravitationalWaveTransient (time and phase quadrature)
     HeterodynedTransientLikelihoodFD                       RelativeBinningGravitationalWaveTransient
     HeterodynedTransientLikelihoodFD(phase_marg=True)      RelativeBinningGravitationalWaveTransient (phase_marg=True)
     MultibandedTransientLikelihoodFD                       MBGravitationalWaveTransient
@@ -24,10 +24,12 @@ import os
 os.environ["JAX_PLATFORMS"] = "cpu"
 
 from pathlib import Path
+from unittest.mock import patch
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from scipy.special import logsumexp
 
 bilby = pytest.importorskip("bilby")
 
@@ -151,10 +153,7 @@ def build_bilby_ifo_from_jim(jim_ifo, f_min: float, f_max: float):
     sampling_frequency = float(jim_ifo.data.sampling_frequency)
     start_time = float(jim_ifo.data.start_time)
 
-    # Zero out contributions outside [f_min, f_max].  bilby's time-marginalization
-    # FFT runs over the *full* one-sided frequency array without a frequency mask,
-    # so keeping data outside the frequency range would add spurious contributions absent in jim
-    # (which pads those bins with zeros).  Zeroing here makes both FFTs identical.
+    # Zero the data outside [f_min, f_max], which jim never reads.
     out_of_band = (frequencies_full < f_min) | (frequencies_full > f_max)
     fd_strain_full[out_of_band] = 0.0
 
@@ -212,9 +211,7 @@ def ripple_pv2_bilby_source(
       ``waveform_arguments['frequency_bin_edges']`` and leaves the key *as-is*
       (bilby's own LAL source functions rename it to ``frequencies`` internally,
       but our custom source must read it directly as ``frequency_bin_edges``).
-    - Non-finite values (NaN/Inf) at DC and very low frequencies are replaced
-      with 0.  This is required for time-marginalized likelihoods that FFT the
-      full frequency array (including f=0) without applying a frequency mask.
+    - Non-finite waveform values at DC and very low frequencies are set to zero.
     """
     import jax.numpy as jnp
     import numpy as np
@@ -304,6 +301,48 @@ def build_bilby_waveform_generator(duration: float, sampling_frequency: float):
     )
 
 
+def bilby_time_quadrature(setup, parameters, tc_range, *, marginalize_phase=False):
+    """Integrate bilby's non-marginalized likelihood over the uniform priors."""
+    generator = build_bilby_waveform_generator(
+        setup["duration"], setup["sampling_frequency"]
+    )
+    likelihood = bilby.gw.likelihood.GravitationalWaveTransient(
+        interferometers=setup["bilby_ifos"],
+        waveform_generator=generator,
+    )
+    polarizations = generator.frequency_domain_strain(parameters)
+    n_times = 10000
+    low, high = tc_range
+    times = GPS + (low + (np.arange(n_times) + 0.5) * ((high - low) / n_times))
+
+    def at_phase(offset):
+        rotation = np.exp(-2j * offset)
+        strain = {mode: h * rotation for mode, h in polarizations.items()}
+        params = {**parameters, "phase": parameters["phase"] + offset}
+        with patch.object(generator, "frequency_domain_strain", lambda _: strain):
+            return np.array(
+                [
+                    likelihood.log_likelihood_ratio({**params, "geocent_time": time})
+                    for time in times
+                ]
+            )
+
+    values = at_phase(0.0)
+    if marginalize_phase:
+        # Three phase samples determine the log likelihood for a single harmonic.
+        opposite = at_phase(np.pi / 2)
+        mean = (values + opposite) / 2
+        cosine = values - mean
+        sine = at_phase(np.pi / 4) - mean
+        phases = np.linspace(0.0, 2 * np.pi, 512, endpoint=False)
+        values = (
+            mean[:, None]
+            + cosine[:, None] * np.cos(2 * phases)
+            + sine[:, None] * np.sin(2 * phases)
+        )
+    return logsumexp(values) - np.log(values.size)
+
+
 # ----------------------------------------------------------------------
 # Shared fixtures
 # ----------------------------------------------------------------------
@@ -386,6 +425,7 @@ class TestTransientLikelihoodFD:
         both sides produce the same waveform.
         """
         from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+        from jimgw.core.single_event.marginalization import PhaseMarginalization
 
         # Use phase=0 for jim: spins computed at phase=0 are consistent with
         # the phase_c=0 that TransientLikelihoodFD.evaluate() enforces.
@@ -397,7 +437,7 @@ class TestTransientLikelihoodFD:
             waveform=setup["waveform"],
             f_min=F_MIN,
             f_max=F_MAX,
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         ).evaluate(jim_params_ph0)
 
         priors = bilby.core.prior.PriorDict()
@@ -421,49 +461,21 @@ class TestTransientLikelihoodFD:
         )
 
     def test_time_marginalized(self, setup):
-        """Time marginalization.
-
-        Both sides integrate over a uniform prior on the coalescence time: Jim over
-        ``tc_range`` around the trigger time, bilby over a uniform prior of the same
-        width. Each sample of the time grid then weighs its spacing divided by the
-        width of the range in both codes.
-
-        bilby is given ``geocent_time = GPS``, the trigger time, as the reference of its
-        waveform. It then labels the shifts of the time grid from the start of the data,
-        so the prior window is ``tc_range`` counted from ``start_time``.
-
-        FD strain outside the frequency range is zeroed in ``build_bilby_ifo_from_jim``
-        so that bilby's unmasked FFT sees the same data as jim.
-        """
+        """Compare with dense time quadrature of bilby's non-marginalized likelihood."""
         from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+        from jimgw.core.single_event.marginalization import TimeMarginalization
 
         tc_range = (-0.1, 0.1)
-        start_time = float(setup["jim_ifos"][0].data.start_time)
 
         jim_ll = TransientLikelihoodFD(
             detectors=setup["jim_ifos"],
             waveform=setup["waveform"],
             f_min=F_MIN,
             f_max=F_MAX,
-            time_marginalization={"tc_range": tc_range},
+            marginalizations=[TimeMarginalization(tc_range)],
         ).evaluate(setup["jim_params"].copy())
 
-        priors = bilby.core.prior.PriorDict()
-        priors["geocent_time"] = bilby.core.prior.Uniform(
-            minimum=start_time + tc_range[0],
-            maximum=start_time + tc_range[1],
-            name="geocent_time",
-        )
-
-        bilby_ll = bilby.gw.likelihood.GravitationalWaveTransient(
-            interferometers=setup["bilby_ifos"],
-            waveform_generator=build_bilby_waveform_generator(
-                setup["duration"], setup["sampling_frequency"]
-            ),
-            time_marginalization=True,
-            jitter_time=False,
-            priors=priors,
-        ).log_likelihood_ratio(setup["bilby_params"].copy())
+        bilby_ll = bilby_time_quadrature(setup, setup["bilby_params"], tc_range)
 
         print(f"\n[TimeMarg] jim={float(jim_ll):.4f}  bilby={float(bilby_ll):.4f}")
         assert jnp.isclose(jim_ll, bilby_ll, rtol=CROSS_VAL_RTOL), (
@@ -480,6 +492,7 @@ class TestTransientLikelihoodFD:
         """
         from jimgw.core.prior import PowerLawPrior
         from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+        from jimgw.core.single_event.marginalization import DistanceMarginalization
 
         dist_min, dist_max = 100.0, 2000.0
 
@@ -495,10 +508,11 @@ class TestTransientLikelihoodFD:
             waveform=setup["waveform"],
             f_min=F_MIN,
             f_max=F_MAX,
-            distance_marginalization={
-                "distance_prior": jim_distance_prior,
-                "n_dist_points": 10000,
-            },
+            marginalizations=[
+                DistanceMarginalization(
+                    distance_prior=jim_distance_prior, n_dist_points=10000
+                )
+            ],
         ).evaluate(setup["jim_params"].copy())
 
         bilby_priors = bilby.core.prior.PriorDict()
@@ -539,6 +553,10 @@ class TestTransientLikelihoodFD:
         """
         from jimgw.core.prior import PowerLawPrior
         from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+        from jimgw.core.single_event.marginalization import (
+            DistanceMarginalization,
+            PhaseMarginalization,
+        )
 
         dist_min, dist_max = 100.0, 2000.0
 
@@ -557,11 +575,12 @@ class TestTransientLikelihoodFD:
             waveform=setup["waveform"],
             f_min=F_MIN,
             f_max=F_MAX,
-            phase_marginalization=True,
-            distance_marginalization={
-                "distance_prior": jim_distance_prior,
-                "n_dist_points": 10000,
-            },
+            marginalizations=[
+                PhaseMarginalization(),
+                DistanceMarginalization(
+                    distance_prior=jim_distance_prior, n_dist_points=10000
+                ),
+            ],
         ).evaluate(jim_params_ph0.copy())
 
         bilby_priors = bilby.core.prior.PriorDict()
@@ -600,51 +619,33 @@ class TestTransientLikelihoodFD:
         )
 
     def test_phase_time_marginalized(self, setup):
-        """Phase+time marginalization.
+        """Compare with dense time and phase quadrature of bilby log likelihood ratios.
 
-        Same phase-consistency caveat as test_phase_marginalized: jim_params
-        must be derived with phase=0 so that the cartesian spins and the phase_c=0
-        that TransientLikelihoodFD.evaluate() enforces are consistent.
-
-        Same time prior as test_time_marginalized: uniform over ``tc_range`` in both codes.
+        Evaluate the non-marginalized likelihood with a single-harmonic phase
+        rotation of the waveform at phase zero.
         """
         from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+        from jimgw.core.single_event.marginalization import (
+            PhaseMarginalization,
+            TimeMarginalization,
+        )
 
         bilby_params_ph0 = {**setup["bilby_params"], "phase": 0.0}
         jim_params_ph0 = bilby_to_jim_params(bilby_params_ph0)
 
         tc_range = (-0.1, 0.1)
-        start_time = float(setup["jim_ifos"][0].data.start_time)
 
         jim_ll = TransientLikelihoodFD(
             detectors=setup["jim_ifos"],
             waveform=setup["waveform"],
             f_min=F_MIN,
             f_max=F_MAX,
-            time_marginalization={"tc_range": tc_range},
-            phase_marginalization=True,
+            marginalizations=[TimeMarginalization(tc_range), PhaseMarginalization()],
         ).evaluate(jim_params_ph0)
 
-        priors = bilby.core.prior.PriorDict()
-        priors["geocent_time"] = bilby.core.prior.Uniform(
-            minimum=start_time + tc_range[0],
-            maximum=start_time + tc_range[1],
-            name="geocent_time",
+        bilby_ll = bilby_time_quadrature(
+            setup, bilby_params_ph0, tc_range, marginalize_phase=True
         )
-        priors["phase"] = bilby.core.prior.Uniform(
-            minimum=0.0, maximum=2 * np.pi, boundary="periodic", name="phase"
-        )
-
-        bilby_ll = bilby.gw.likelihood.GravitationalWaveTransient(
-            interferometers=setup["bilby_ifos"],
-            waveform_generator=build_bilby_waveform_generator(
-                setup["duration"], setup["sampling_frequency"]
-            ),
-            time_marginalization=True,
-            phase_marginalization=True,
-            jitter_time=False,
-            priors=priors,
-        ).log_likelihood_ratio(bilby_params_ph0.copy())
 
         print(f"\n[PhaseTimeMarg] jim={float(jim_ll):.4f}  bilby={float(bilby_ll):.4f}")
         assert jnp.isclose(jim_ll, bilby_ll, rtol=CROSS_VAL_RTOL), (
@@ -721,6 +722,7 @@ class TestHeterodynedTransientLikelihoodFD:
         from jimgw.core.single_event.likelihood import (
             HeterodynedTransientLikelihoodFD,
         )
+        from jimgw.core.single_event.marginalization import PhaseMarginalization
 
         bilby_ref_params = setup["bilby_params"].copy()
         bilby_ref_params_ph0 = {**bilby_ref_params, "phase": 0.0}
@@ -753,7 +755,7 @@ class TestHeterodynedTransientLikelihoodFD:
             f_max=F_MAX,
             epsilon=0.5,
             reference_parameters=jim_ref_params,
-            phase_marginalization=True,
+            marginalizations=[PhaseMarginalization()],
         )
 
         # Slightly perturb to move away from reference point; keep phase=0 so

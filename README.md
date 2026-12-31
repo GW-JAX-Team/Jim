@@ -2,7 +2,7 @@
 
 ### A JAX-based gravitational-wave inference toolkit
 
-[![pre-commit.ci status](https://results.pre-commit.ci/badge/github/GW-JAX-Team/Jim/main.svg)](https://results.pre-commit.ci/latest/github/GW-JAX-Team/Jim/main) [![CI](https://github.com/GW-JAX-Team/Jim/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/GW-JAX-Team/Jim/actions/workflows/CI.yml) [![coverage](https://img.shields.io/coveralls/github/GW-JAX-Team/Jim/main)](https://coveralls.io/github/GW-JAX-Team/Jim?branch=main) [![PyPI](https://img.shields.io/pypi/v/JimGW.svg)](https://pypi.org/project/JimGW/) [![Python](https://img.shields.io/pypi/pyversions/JimGW.svg)](https://pypi.org/project/JimGW/) [![docs](https://img.shields.io/badge/docs-online-blue)](https://gw-jax-team.github.io/Jim/) [![license](https://img.shields.io/badge/License-MIT-blue)](https://github.com/GW-JAX-Team/Jim/blob/main/LICENSE)
+[![pre-commit.ci status](https://results.pre-commit.ci/badge/github/GW-JAX-Team/Jim/main.svg)](https://results.pre-commit.ci/latest/github/GW-JAX-Team/Jim/main) [![CI](https://github.com/GW-JAX-Team/Jim/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/GW-JAX-Team/Jim/actions/workflows/CI.yml) [![coverage](https://img.shields.io/coveralls/github/GW-JAX-Team/Jim/main)](https://coveralls.io/github/GW-JAX-Team/Jim?branch=main) [![PyPI](https://img.shields.io/pypi/v/JimGW.svg)](https://pypi.org/project/JimGW/) [![Python](https://img.shields.io/badge/python-3.12--3.14-blue.svg)](https://github.com/GW-JAX-Team/Jim/blob/main/pyproject.toml) [![docs](https://img.shields.io/badge/docs-online-blue)](https://gw-jax-team.github.io/Jim/) [![license](https://img.shields.io/badge/License-MIT-blue)](https://github.com/GW-JAX-Team/Jim/blob/main/LICENSE)
 
 Jim is a JAX-based toolkit for Bayesian parameter estimation of gravitational-wave sources.
 It pairs differentiable waveform models from [ripple](https://github.com/GW-JAX-Team/ripple) with GPU-accelerated JAX-based samplers, enabling massively parallel inference.
@@ -38,6 +38,8 @@ If you have an NVIDIA GPU, install the CUDA-enabled version:
 ```bash
 pip install JimGW[cuda]
 ```
+
+For AMD GPUs, see the [installation guide](https://gw-jax-team.github.io/Jim/stable/installation/).
 
 If you want to install the latest version of Jim, you can clone this repo and install it locally:
 

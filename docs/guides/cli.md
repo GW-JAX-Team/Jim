@@ -108,8 +108,7 @@ PSD and ASD formats are described in the note on PSD and ASD files below.
 | `asd_files` | dict[str, path] | — | Map from detector name to ASD file. Exactly one of `psd_files` and `asd_files` is required. |
 | `strain_channels` | dict[str, str] | `{}` | Channel name per detector for GWF/HDF5 files (e.g. `"H1:GDS-CALIB_STRAIN"`). If omitted, common LIGO/Virgo preset channel names are tried for `.gwf` files. |
 
-For `detectors = ["ET"]`, provide separate entries for `ET1`, `ET2` and `ET3` in
-`strain_files`, `strain_channels`, `psd_files` and `asd_files`.
+For `detectors = ["ET"]`, provide separate entries for `ET1`, `ET2` and `ET3` in `strain_files`, `strain_channels`, `psd_files` and `asd_files`.
 `detectors = ["ET_2L"]` works the same way with `ET_Sar` and `ET_EMR`.
 
 Example with `.npz` files (no channels required):
@@ -280,10 +279,14 @@ The CLI auto-infers transforms for all other cases and declares the angles that 
 | `f_max` | float | — | Upper frequency cutoff in Hz |
 | `fixed_parameters` | dict[str, float] | `{}` | Parameters held fixed at these values and excluded from sampling |
 | `phase_marginalization` | bool | `false` | Analytically marginalise over coalescence phase |
-| `time_marginalization` | table | — | Optional — Analytically marginalise over coalescence time (see below) |
-| `distance_marginalization` | table | — | Optional — Analytically marginalise over luminosity distance (see below) |
+| `time_marginalization` | table | — | Optional — Numerically marginalise over coalescence time (see below) |
+| `distance_marginalization` | table | — | Optional — Numerically marginalise over luminosity distance (see below) |
 | `heterodyne` | table | — | Optional — Use the relative-binning likelihood (see below) |
 | `multiband` | table | — | Optional — Use the multi-banded likelihood (see below) |
+
+The marginalisations can be combined, except time with distance, which would be too slow.
+The likelihood with `heterodyne` supports phase and distance marginalisation, and the one with `multiband` supports none.
+A marginalised parameter must not appear in `[prior]` or `fixed_parameters`.
 
 ### `[likelihood.time_marginalization]`
 

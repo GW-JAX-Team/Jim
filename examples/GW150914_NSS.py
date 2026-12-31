@@ -26,6 +26,7 @@ from jimgw.core.single_event.helpers import (
     get_default_sample_transforms,
 )
 from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+from jimgw.core.single_event.marginalization import PhaseMarginalization
 from jimgw.core.single_event.waveform import RippleIMRPhenomXAS
 from jimgw.samplers.config import BlackJAXNSSConfig
 
@@ -95,7 +96,7 @@ likelihood = TransientLikelihoodFD(
     waveform=waveform,
     f_min=fmin,
     f_max=fmax,
-    phase_marginalization=True,
+    marginalizations=[PhaseMarginalization()],
 )
 
 # ----------------------------------------------------------------------

@@ -26,6 +26,10 @@ from jimgw.core.single_event.helpers import (
     get_default_sample_transforms,
 )
 from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+from jimgw.core.single_event.marginalization import (
+    PhaseMarginalization,
+    TimeMarginalization,
+)
 from jimgw.core.single_event.waveform import RippleIMRPhenomD_NRTidalv2
 from jimgw.samplers.config import BlackJAXSwiGConfig
 
@@ -64,7 +68,7 @@ waveform = RippleIMRPhenomD_NRTidalv2(f_ref=20.0)
 # Prior
 # ----------------------------------------------------------------------
 
-# t_c and phase_c are analytically marginalized below, so neither is a
+# t_c and phase_c are marginalized below, so neither is a
 # sampled (or sampling-space) parameter and both are omitted here.
 prior = CombinePrior(
     [
@@ -99,8 +103,7 @@ likelihood = TransientLikelihoodFD(
     waveform=waveform,
     f_min=fmin,
     f_max=fmax,
-    phase_marginalization=True,
-    time_marginalization={"tc_range": (-0.03, 0.03)},
+    marginalizations=[PhaseMarginalization(), TimeMarginalization((-0.03, 0.03))],
 )
 
 # ----------------------------------------------------------------------

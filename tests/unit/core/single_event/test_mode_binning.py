@@ -260,9 +260,9 @@ def test_waveform_cache_and_given_edges(network):
             for name in ("s1_x", "ra", "dec", "psi", "t_c")
             for bad in (np.nan, np.inf)
         ),
-        # A symmetric mass ratio above 1/4 is finite, but its waveform is not.
+        # The parameter is finite, but the waveform at a distance of zero is not.
         pytest.param(
-            {"reference_parameters": {**TRUTH, "eta": 0.3}},
+            {"reference_parameters": {**TRUTH, "d_L": 0.0}},
             "is not finite",
             marks=pytest.mark.slow,
         ),

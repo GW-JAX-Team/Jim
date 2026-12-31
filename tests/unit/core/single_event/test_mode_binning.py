@@ -1,0 +1,281 @@
+"""Tests of the mode-by-mode binned likelihood of IMRPhenomXPHM."""
+
+import importlib
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.scipy.special import logsumexp
+
+from jimgw.core.single_event.detector import get_ET, get_H1, get_L1, get_V1
+from jimgw.core.single_event.likelihood import TransientLikelihoodFD
+from jimgw.core.single_event.transform_utils import spin_angles_to_cartesian_spin
+from jimgw.core.single_event.waveform import RippleIMRPhenomD, RippleIMRPhenomXPHM
+
+xphm = importlib.import_module("ripplegw.waveforms.cbc.IMRPhenomX.IMRPhenomXPHM")
+if not hasattr(xphm, "_coprecessing_modes"):
+    pytest.skip("ripple without separate XPHM modes", allow_module_level=True)
+
+from jimgw.core.single_event.mode_binning import (
+    ModeBinnedTransientLikelihoodFD,
+    _lift,
+)
+
+GPS, F_MIN = 1126259462.4, 20.0
+F_MAX = {"H1": 500.0, "L1": 450.0, "V1": 300.0}
+# The same phases in both averages: a loud signal needs many more for the integral itself.
+PHASES = 16
+TRUTH = {
+    "M_c": 28.0,
+    "eta": 0.235,
+    "s1_x": 0.4,
+    "s1_y": -0.2,
+    "s1_z": 0.3,
+    "s2_x": -0.1,
+    "s2_y": 0.5,
+    "s2_z": -0.2,
+    "d_L": 500.0,
+    "phase_c": 0.7,
+    "t_c": 0.004,
+    "iota": 1.1,
+    "ra": 1.375,
+    "dec": -0.8,
+    "psi": 0.4,
+}
+SCALES = {
+    "M_c": 0.1,
+    "eta": 0.002,
+    "d_L": 25.0,
+    "phase_c": 0.3,
+    "t_c": 2e-4,
+    "iota": 0.05,
+    "ra": 0.01,
+    "dec": 0.01,
+    "psi": 0.05,
+}
+
+
+REFERENCE = {**TRUTH, "M_c": 28.03, "iota": 1.08, "t_c": 0.0041, "s1_y": -0.15}
+
+
+class Compiled(xphm.IMRPhenomXPHM):
+    """The same waveform, compiled: without that each evaluation takes many seconds."""
+
+    __call__ = jax.jit(xphm.IMRPhenomXPHM.__call__, static_argnums=0)
+
+
+def simulated(getters, signal=True):
+    """Return detectors with noise, and with a precessing signal in it if wanted."""
+    waveform, detectors = RippleIMRPhenomXPHM(f_ref=20.0), []
+    # One instance, because each new one is compiled again.
+    compiled = Compiled(20.0)
+    for i, get in enumerate(getters):
+        detector = get()
+        detector.load_and_set_psd()
+        detector.simulate_and_set_noise(
+            duration=2.0,
+            sampling_frequency=1024.0,
+            trigger_time=GPS,
+            post_trigger_duration=1.0,
+            f_min=F_MIN,
+            f_max=512.0,
+            rng_key=jax.random.key(i),
+        )
+        if signal:
+            # The start of the signal wraps around, for both likelihoods alike.
+            detector.inject_signal(compiled, TRUTH, allow_wraparound=True)
+        detectors.append(detector)
+    return detectors, waveform
+
+
+@pytest.fixture(scope="module")
+def network():
+    """Return three detectors with data, and the waveform."""
+    return simulated((get_H1, get_L1, get_V1))
+
+
+@pytest.fixture(scope="module")
+def noise():
+    """Return one detector with noise only, which needs no waveform, and the waveform."""
+    return simulated((get_H1,), signal=False)
+
+
+def near_the_truth(count, seed=0):
+    """Return points around the true parameters, with random in-plane spins."""
+    rng = np.random.default_rng(seed)
+    points = {k: np.full(count, v) for k, v in TRUTH.items()}
+    for name, scale in SCALES.items():
+        points[name] = points[name] + scale * rng.standard_normal(count)
+    for name in ("s1_x", "s1_y", "s2_x", "s2_y"):
+        points[name] = points[name] + 0.1 * rng.uniform(-1, 1, count)
+    return points
+
+
+def turned(params, phase):
+    """Turn both in-plane spins by minus the phase, which keeps the direction of the observer."""
+    c, s = jnp.cos(phase), jnp.sin(phase)
+    result = {**params, "phase_c": phase}
+    for i in (1, 2):
+        x, y = params[f"s{i}_x"], params[f"s{i}_y"]
+        result |= {f"s{i}_x": c * x + s * y, f"s{i}_y": c * y - s * x}
+    return result
+
+
+@pytest.fixture(scope="module")
+def pair(network):
+    """Return the compiled unbinned and phase-averaged binned likelihoods of two detectors."""
+    detectors, waveform = network
+    bounds = {"f_min": F_MIN, "f_max": {name: F_MAX[name] for name in ("H1", "L1")}}
+    exact = TransientLikelihoodFD(detectors[:2], waveform, **bounds)
+    binned = ModeBinnedTransientLikelihoodFD(
+        detectors[:2],
+        waveform,
+        reference_parameters=REFERENCE,
+        phase_marginalization=True,
+        n_phases=PHASES,
+        **bounds,
+    )
+    assert binned.marginalized_parameter_names == ("phase_c",)
+    return jax.jit(exact.evaluate), jax.jit(binned.evaluate)
+
+
+def average(evaluate, at_phase):
+    """Average a likelihood over the phase, for the parameters that ``at_phase`` returns."""
+    phases = 2 * np.pi * np.arange(PHASES) / PHASES
+    values = jnp.array([evaluate(at_phase(phase)) for phase in phases])
+    return logsumexp(values) - jnp.log(PHASES)
+
+
+def test_lifted_reference_keeps_the_arrival_time():
+    """Where the waveform is zero, the reference still has the phase of its arrival time."""
+    phase = np.exp(-2j * np.pi * np.arange(5) * 0.13)
+    size = np.array([[3.0, 2.0, 1.0, 0.0, 0.0]])
+    np.testing.assert_allclose(_lift(size * phase, 0.02, phase), (size + 0.06) * phase)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("count", "epsilon", "tolerance"), [(2, 1e-3, 1e-6), (3, 0.05, 0.02)]
+)
+def test_sampled_phase_matches_the_unbinned_likelihood(
+    network, count, epsilon, tolerance
+):
+    """The value agrees with every frequency, and exactly if each frequency is an edge."""
+    detectors, waveform = network
+    detectors = detectors[:count]
+    bounds = {"f_min": F_MIN, "f_max": {d.name: F_MAX[d.name] for d in detectors}}
+    exact = TransientLikelihoodFD(detectors, waveform, **bounds)
+    binned = ModeBinnedTransientLikelihoodFD(
+        detectors,
+        waveform,
+        reference_parameters=REFERENCE,
+        epsilon=epsilon,
+        **bounds,
+    )
+    points = near_the_truth(8)
+    # One point at a time keeps the memory low.
+    expected = jax.lax.map(exact.evaluate, points)
+    found = jax.lax.map(binned.evaluate, points)
+    # The signal is loud enough for a wrong mode or detector to show.
+    assert float(jnp.max(expected)) > 50
+    np.testing.assert_allclose(found, expected, rtol=0.0, atol=tolerance)
+    every = len(binned.frequencies) - 1
+    assert binned.n_bins == every if count == 2 else binned.n_bins < 0.6 * every
+
+
+@pytest.mark.slow
+def test_averaged_phase_turns_the_spins(pair):
+    """The average equals that over phase_c with turning spins, and not with fixed ones."""
+    exact, binned = pair
+    points = near_the_truth(3, seed=1)
+    rows = [{k: v[i] for k, v in points.items()} for i in range(3)]
+    found = [binned(p) for p in rows]
+    expected = [average(exact, lambda phase, p=p: turned(p, phase)) for p in rows]
+    fixed = [average(exact, lambda phase, p=p: {**p, "phase_c": phase}) for p in rows]
+    np.testing.assert_allclose(found, expected, rtol=0.0, atol=0.02)
+    assert np.abs(np.subtract(fixed, expected)).max() > 0.5
+
+
+@pytest.mark.slow
+def test_averaged_phase_with_spin_angles(pair):
+    """With the usual spin angles the average over phase_c needs no condition on the prior."""
+    exact, binned = pair
+    angles = (1.2, 0.8, 1.0, 1.9, 2.1, 0.6, 0.5)
+    names = ("iota", "s1_x", "s1_y", "s1_z", "s2_x", "s2_y", "s2_z")
+    q = 0.6
+    convert = jax.jit(
+        lambda phase: spin_angles_to_cartesian_spin(
+            *angles, TRUTH["M_c"], q, 20.0, phase
+        )
+    )
+
+    def at_phase(phase):
+        converted = dict(zip(names, convert(phase), strict=True))
+        return {**TRUTH, **converted, "eta": q / (1 + q) ** 2, "phase_c": phase}
+
+    np.testing.assert_allclose(
+        binned(at_phase(0.0)), average(exact, at_phase), rtol=0.0, atol=0.02
+    )
+
+
+@pytest.mark.slow
+def test_waveform_cache_and_given_edges(network):
+    """The cache gives the same value at another distance, and given edges are used."""
+    detectors, waveform = network
+    edges = np.geomspace(20.1, 500.0, 200)
+    binned = ModeBinnedTransientLikelihoodFD(
+        detectors[:1],
+        waveform,
+        reference_parameters=REFERENCE,
+        f_min=F_MIN,
+        f_max=500.0,
+        bin_edges=edges,
+    )
+    grid = np.asarray(binned.freq_grid)
+    assert grid[0] == 20.0 and grid[-1] == 500.0 and len(grid) <= 201
+    assert np.abs(grid[:, None] - edges).min(axis=0).max() <= 0.25
+
+    @jax.jit
+    def both(far):
+        cache = binned.generate_waveform(TRUTH)
+        return binned.evaluate_from_waveform(far, cache), binned.evaluate(far)
+
+    np.testing.assert_allclose(*both({**TRUTH, "d_L": 700.0}), rtol=1e-10)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"waveform": RippleIMRPhenomD(f_ref=20.0)}, "needs IMRPhenomXPHM"),
+        ({"detectors": get_ET(earth_rotation=True)}, "earth_rotation switched on"),
+        ({"detectors": get_ET(finite_arm_length=True)}, "finite_arm_length switched"),
+        pytest.param(
+            {"reference_parameters": {**TRUTH, "s1_x": np.nan}},
+            "is not finite",
+            marks=pytest.mark.slow,
+        ),
+        ({"bin_edges": [30.0]}, "at least two increasing"),
+        ({"bin_edges": []}, "at least two increasing"),
+        ({"bin_edges": [30.0, 2000.0]}, "must lie in the frequency range"),
+        ({"bin_edges": [30.0, 40.0], "epsilon": 0.1}, "at most one"),
+        ({"epsilon": 0.0}, "finite positive"),
+        ({"n_phases": 8}, "at least 16"),
+        (
+            {"phase_marginalization": True, "fixed_parameters": {"phase_c": 0.0}},
+            "phase_c fixed",
+        ),
+    ],
+)
+def test_inputs_that_are_refused(noise, change, message):
+    """Each refused input names its cause."""
+    detectors, waveform = noise
+    arguments = {
+        "detectors": detectors[:1],
+        "waveform": waveform,
+        "reference_parameters": REFERENCE,
+        "f_min": F_MIN,
+        "f_max": 500.0,
+    } | change
+    with pytest.raises((ValueError, TypeError), match=message):
+        ModeBinnedTransientLikelihoodFD(**arguments)

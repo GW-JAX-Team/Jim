@@ -147,13 +147,14 @@ Callables are evaluated in **insertion order**, so later entries in `fixed_param
 
 ## Fast Likelihoods
 
-`HeterodynedTransientLikelihoodFD` and `MultibandedTransientLikelihoodFD` are both approximations that trade exactness for speed.
+The likelihoods in this section are approximations that trade exactness for speed.
 They are suitable when the full likelihood is computationally expensive (e.g., long duration signals) and the signal is well-approximated by the underlying assumptions of the method.
 The [technical notes](../notes/likelihood_details.md#heterodyning-relative-binning) describe how each method chooses its bins and bands.
 
 | Likelihood | Method |
 | --- | --- |
 | `HeterodynedTransientLikelihoodFD` | Relative binning around a reference waveform |
+| `ModeBinnedTransientLikelihoodFD` | Relative binning of each co-precessing mode of IMRPhenomXPHM |
 | `MultibandedTransientLikelihoodFD` | Geometric frequency banding |
 
 ### HeterodynedTransientLikelihoodFD
@@ -211,6 +212,33 @@ The optimiser runs `evosax.CMA_ES` with a JAX-native ask/tell loop, so the wavef
 It stops once `optimizer_n_steps` generations have run, the best log-likelihood found reaches `optimizer_target`, or CMA-ES's own convergence/stall criterion (evosax's `cma_cond`, using its built-in default tolerances) detects that the search has converged or numerically degenerated — whichever comes first.
 The stall tolerances are not user-configurable.
 Leave `optimizer_target` unset to run up to the full `optimizer_n_steps`; the search may still stop earlier once it stalls.
+
+### ModeBinnedTransientLikelihoodFD
+
+`ModeBinnedTransientLikelihoodFD` is for IMRPhenomXPHM only.
+The ratio of two precessing waveforms with higher modes is not smooth in frequency, but the ratio of each co-precessing mode is, so each mode has its own reference and its own sums over the bins.
+
+```python
+from jimgw.core.single_event.mode_binning import ModeBinnedTransientLikelihoodFD
+from jimgw.core.single_event.waveform import RippleIMRPhenomXPHM
+
+likelihood = ModeBinnedTransientLikelihoodFD(
+    detectors=[H1, L1],
+    waveform=RippleIMRPhenomXPHM(f_ref=20.0),
+    f_min=20.0,
+    f_max=1024.0,
+    reference_parameters=ref_params,  # dict with all waveform parameters
+    phase_marginalization=True,
+)
+```
+
+- **Reference parameters:** they must be close to the best fit, because the ratio to the reference has to be close to a straight line over each bin.
+- **Phase:** `phase_marginalization=True` averages the likelihood numerically over a uniform `phase_c`, including the higher modes.
+- **Spins:** the sampled in-plane spins are then those at `phase_c = 0`.
+  With the angles `theta_jn`, `phi_jl`, `tilt_1`, `tilt_2` and `phi_12`, the average holds for any prior on these angles.
+  With Cartesian spins, the prior must not change when both in-plane spins turn by the same angle.
+  A box in `s1_x` and `s1_y` is not such a prior.
+- **Detectors:** the response must not depend on the frequency, so `earth_rotation` and `finite_arm_length` must be off.
 
 ### MultibandedTransientLikelihoodFD
 

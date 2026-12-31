@@ -3,6 +3,7 @@
 import ctypes
 import itertools
 import os
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -33,6 +34,11 @@ def check_platform() -> None:
         raise ValueError(
             "The compiled kernel of ModeBinnedTransientLikelihoodFD needs double precision. "
             "Set the option jax_enable_x64."
+        )
+    if shutil.which("c++") is None:
+        raise ValueError(
+            "The compiled kernel of ModeBinnedTransientLikelihoodFD needs the C++ compiler "
+            "'c++', which was not found."
         )
 
 

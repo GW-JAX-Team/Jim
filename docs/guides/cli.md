@@ -25,11 +25,12 @@ jim-run [CONFIG] [OPTIONS]
 
 Run `jim-run --lightning-options` to see the choices available in your installation.
 Start with a profile that matches the likelihood you want to sample.
-All four profiles select `type = "lightning"`.
+All profiles below select `type = "lightning"`.
 
 | Profile | Backend | Inputs | Result |
 | --- | --- | --- | --- |
 | `lightning-precessing` | `jax` | Standard Jim likelihood, here IMRPhenomPv2 with open data | Equal-weight draws in `samples.npz` |
+| `lightning-xphm` | `jax` | IMRPhenomXPHM with mode-by-mode binning and a compiled CPU kernel, here a simulated signal | Equal-weight draws in `samples.npz` |
 | `aligned-gwosc` | `cpu` or `cuda` | IMRPhenomD with open data | Weighted rows in `posterior.npz` |
 | `aligned-file` | `cpu` or `cuda` | IMRPhenomD with local strain and PSD files | Weighted rows in `posterior.npz` |
 | `aligned-bbh` | `cpu` or `cuda` | IMRPhenomD with conditioned data | Weighted rows in `posterior.npz` |
@@ -50,6 +51,100 @@ The last command downloads H1 and L1 data for GW150914 and runs a single nested 
 The example samples all six Cartesian spin components independently and uniformly between -0.5 and 0.5.
 These illustrative priors keep both spin magnitudes below one and favour some orientations over others.
 Choose priors and check convergence for your analysis before interpreting the samples.
+
+### Run IMRPhenomXPHM with mode-by-mode binning
+
+```bash
+jim-run --init xphm.toml --profile lightning-xphm
+jim-run xphm.toml --check
+jim-run xphm.toml
+```
+
+The example samples a simulated signal in H1 and L1 with the spin angles, and averages the likelihood over the reference phase:
+
+```toml
+seed = 0
+
+# A simulated signal, so that this example needs no download. See [data] in the guide for open data and files.
+[data]
+type = "injection"
+detectors = ["H1", "L1"]
+trigger_time = 1126259462.4
+duration = 16.0
+sampling_frequency = 2048.0
+noise_seed = 0
+
+[data.injection_parameters]
+M_c      = 28.0
+q        = 0.6
+theta_jn = 1.1
+phi_jl   = 1.0
+tilt_1   = 1.0
+tilt_2   = 0.8
+phi_12   = 2.0
+a_1      = 0.7
+a_2      = 0.4
+d_L      = 900.0
+phase_c  = 0.7
+psi      = 0.4
+t_c      = 0.0
+ra       = 1.375
+dec      = -0.8
+
+[waveform]
+approximant = "IMRPhenomXPHM"
+f_ref = 20.0
+
+# phase_c has no prior, because the likelihood is averaged over it.
+[prior]
+M_c      = { type = "uniform",   min = 20.0,  max = 40.0  }
+q        = { type = "uniform",   min = 0.125, max = 1.0   }
+theta_jn = { type = "sine" }
+phi_jl   = { type = "uniform",   min = 0.0,   max = 6.283185307179586 }
+tilt_1   = { type = "sine" }
+tilt_2   = { type = "sine" }
+phi_12   = { type = "uniform",   min = 0.0,   max = 6.283185307179586 }
+a_1      = { type = "uniform",   min = 0.0,   max = 0.99  }
+a_2      = { type = "uniform",   min = 0.0,   max = 0.99  }
+d_L      = { type = "power_law", min = 100.0, max = 5000.0, alpha = 2.0 }
+t_c      = { type = "uniform",   min = -0.1,  max = 0.1   }
+psi      = { type = "uniform",   min = 0.0,   max = 3.141592653589793 }
+ra       = { type = "uniform",   min = 0.0,   max = 6.283185307179586 }
+dec      = { type = "cosine" }
+
+[likelihood]
+f_min = 20.0
+f_max = 1024.0
+phase_marginalization = true
+
+[likelihood.mode_binning]
+compiled = true
+
+# For real data use type = "provided" with parameters close to the best fit.
+[likelihood.mode_binning.reference_parameters]
+type = "injection"
+
+[sampling]
+detector_frame_time = false
+detector_frame_sky = false
+
+[sampler]
+type = "lightning"
+backend = "jax"
+n_live = 512
+n_delete = 128
+steps = 896
+max_iter = 1000
+dlogz = 0.1
+
+[output]
+dir = "output/xphm"
+save_corner = false
+```
+
+The kernel runs on the CPU and needs the C++ compiler `c++`.
+Building it takes about a minute at the start of each run.
+See [`[likelihood.mode_binning]`](#likelihoodmode_binning) for the settings.
 
 ### Choose the waveform and network independently
 
@@ -635,9 +730,11 @@ The CLI auto-infers transforms for all other cases and declares the angles that 
 | `distance_marginalization` | table | — | Optional — Numerically marginalise over luminosity distance (see below) |
 | `heterodyne` | table | — | Optional — Use the relative-binning likelihood (see below) |
 | `multiband` | table | — | Optional — Use the multi-banded likelihood (see below) |
+| `mode_binning` | table | — | Optional — Use the mode-by-mode binning of IMRPhenomXPHM (see below) |
 
 The marginalisations can be combined, except time with distance, which would be too slow.
 The likelihood with `heterodyne` supports phase and distance marginalisation, and the one with `multiband` supports none.
+With `mode_binning`, only the phase can be marginalised, as an average over 2π.
 A marginalised parameter must not appear in `[prior]` or `fixed_parameters`.
 
 ### `[likelihood.time_marginalization]`
@@ -686,6 +783,25 @@ n_steps = 1000
 Enables `MultibandedTransientLikelihoodFD` (geometric frequency banding).
 
 All fields are optional; when omitted, defaults are chosen adaptively based on the data and prior.
+
+### `[likelihood.mode_binning]`
+
+Enables `ModeBinnedTransientLikelihoodFD`, relative binning for IMRPhenomXPHM that bins each co-precessing mode separately.
+
+```toml
+[likelihood.mode_binning]
+compiled = true     # compiled CPU kernel; false uses the portable JAX code
+# epsilon = 0.05    # largest change of the phase bound over a bin in rad (default)
+# n_phases = 1024   # phases of the average with phase_marginalization (default)
+
+[likelihood.mode_binning.reference_parameters]
+type = "provided"   # "provided" | "injection"
+values = { M_c = 28.0, eta = 0.234, s1_x = 0.4, s1_y = -0.2, s1_z = 0.3, s2_x = -0.1, s2_y = 0.2, s2_z = 0.1, d_L = 900.0, phase_c = 0.0, iota = 1.1, ra = 1.375, dec = -0.8, psi = 0.4, t_c = 0.0 }
+```
+
+- **Reference:** it must be close to the best fit, because the bins are accurate only near it. There is no search for it. `values` are in likelihood space, with `eta` and Cartesian spins.
+- **Averaged phase:** `phase_marginalization = true` needs a prior that does not change when both in-plane spins turn by the same angle. Use the spin angles as in the profile, or a `uniform_sphere` prior for each spin. Priors on `s1_x`, `s1_y`, `s2_x` or `s2_y` are refused.
+- **Not supported:** `heterodyne`, `multiband`, time and distance marginalisation, `earth_rotation` and `finite_arm_length`.
 
 ---
 

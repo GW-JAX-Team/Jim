@@ -89,6 +89,7 @@ def run(
             Literal[
                 "flowmc",
                 "lightning-precessing",
+                "lightning-xphm",
                 "aligned-bbh",
                 "aligned-bns",
                 "aligned-gwosc",
@@ -301,6 +302,11 @@ def run(
                 fixed_names=set(cfg.likelihood.fixed_parameters),
                 marginalized_names=cfg.likelihood.marginalized_names,
             )
+        binning = cfg.likelihood.mode_binning
+        if binning is not None and binning.compiled:
+            from jimgw.core.single_event.mode_binning_native import check_platform
+
+            check_platform()
     except (ValueError, KeyError, NotImplementedError) as exc:
         typer.echo(
             f"Invalid configuration for {cfg.waveform.approximant}: {exc}", err=True

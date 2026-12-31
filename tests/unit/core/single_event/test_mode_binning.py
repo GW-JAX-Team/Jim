@@ -11,15 +11,18 @@ from jax.scipy.special import logsumexp
 from jimgw.core.single_event.detector import get_ET, get_H1, get_L1, get_V1
 from jimgw.core.single_event.likelihood import TransientLikelihoodFD
 from jimgw.core.single_event.transform_utils import spin_angles_to_cartesian_spin
+from jimgw.core.single_event.transforms import SpinAnglesToCartesianSpinTransform
 from jimgw.core.single_event.waveform import RippleIMRPhenomD, RippleIMRPhenomXPHM
 
 xphm = importlib.import_module("ripplegw.waveforms.cbc.IMRPhenomX.IMRPhenomXPHM")
 if not hasattr(xphm, "_coprecessing_modes"):
     pytest.skip("ripple without separate XPHM modes", allow_module_level=True)
 
+from jimgw.core.single_event import mode_binning_native
 from jimgw.core.single_event.mode_binning import (
     ModeBinnedTransientLikelihoodFD,
     _lift,
+    _turn_to_zero_phase,
 )
 
 GPS, F_MIN = 1126259462.4, 20.0
@@ -383,3 +386,41 @@ def test_refused_bin_edges_leave_the_detectors_as_they_were(bin_edges):
             bin_edges=bin_edges,
         )
     assert not detectors[0].is_frozen
+
+
+ANGLES = {"theta_jn": 1.1, "phi_jl": 1.0, "tilt_1": 1.0, "tilt_2": 0.8}
+ANGLES |= {"phi_12": 2.0, "a_1": 0.7, "a_2": 0.4, "M_c": 28.0, "q": 0.6}
+
+
+def test_an_averaged_reference_is_turned_to_zero_phase():
+    """The spin angles give in-plane spins that depend on the phase, for the same signal."""
+    turned = dict(
+        SpinAnglesToCartesianSpinTransform(20.0).forward(ANGLES | {"phase_c": 0.7})
+    )
+    expected = SpinAnglesToCartesianSpinTransform(20.0, fixed_phase=True).forward(
+        ANGLES
+    )
+    assert abs(turned["s1_x"] - expected["s1_x"]) > 0.1
+    _turn_to_zero_phase(turned)
+    assert turned["phase_c"] == 0.0
+    for name in ("s1_x", "s1_y", "s1_z", "s2_x", "s2_y", "s2_z", "iota"):
+        np.testing.assert_allclose(turned[name], expected[name], rtol=0, atol=1e-12)
+
+
+def test_a_missing_reference_parameter_is_refused(noise):
+    detectors, waveform = noise
+    reference = {k: v for k, v in REFERENCE.items() if k not in ("s1_x", "ra")}
+    with pytest.raises(ValueError, match="'s1_x', 'ra'.* missing"):
+        ModeBinnedTransientLikelihoodFD(
+            detectors,
+            waveform,
+            reference_parameters=reference,
+            phase_marginalization=True,
+        )
+
+
+def test_compiled_kernel_needs_a_compiler(monkeypatch):
+    mode_binning_native.check_platform()
+    monkeypatch.setattr(mode_binning_native.shutil, "which", lambda name: None)
+    with pytest.raises(ValueError, match="C\\+\\+ compiler"):
+        mode_binning_native.check_platform()

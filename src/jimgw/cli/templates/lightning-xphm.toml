@@ -1,0 +1,77 @@
+seed = 0
+
+# A simulated signal, so that this example needs no download. See [data] in the guide for open data and files.
+[data]
+type = "injection"
+detectors = ["H1", "L1"]
+trigger_time = 1126259462.4
+duration = 16.0
+sampling_frequency = 2048.0
+noise_seed = 0
+
+[data.injection_parameters]
+M_c      = 28.0
+q        = 0.6
+theta_jn = 1.1
+phi_jl   = 1.0
+tilt_1   = 1.0
+tilt_2   = 0.8
+phi_12   = 2.0
+a_1      = 0.7
+a_2      = 0.4
+d_L      = 900.0
+phase_c  = 0.7
+psi      = 0.4
+t_c      = 0.0
+ra       = 1.375
+dec      = -0.8
+
+[waveform]
+approximant = "IMRPhenomXPHM"
+f_ref = 20.0
+
+# phase_c has no prior, because the likelihood is averaged over it.
+[prior]
+M_c      = { type = "uniform",   min = 20.0,  max = 40.0  }
+q        = { type = "uniform",   min = 0.125, max = 1.0   }
+theta_jn = { type = "sine" }
+phi_jl   = { type = "uniform",   min = 0.0,   max = 6.283185307179586 }
+tilt_1   = { type = "sine" }
+tilt_2   = { type = "sine" }
+phi_12   = { type = "uniform",   min = 0.0,   max = 6.283185307179586 }
+a_1      = { type = "uniform",   min = 0.0,   max = 0.99  }
+a_2      = { type = "uniform",   min = 0.0,   max = 0.99  }
+d_L      = { type = "power_law", min = 100.0, max = 5000.0, alpha = 2.0 }
+t_c      = { type = "uniform",   min = -0.1,  max = 0.1   }
+psi      = { type = "uniform",   min = 0.0,   max = 3.141592653589793 }
+ra       = { type = "uniform",   min = 0.0,   max = 6.283185307179586 }
+dec      = { type = "cosine" }
+
+[likelihood]
+f_min = 20.0
+f_max = 1024.0
+phase_marginalization = true
+
+[likelihood.mode_binning]
+compiled = true
+
+# For real data use type = "provided" with parameters close to the best fit.
+[likelihood.mode_binning.reference_parameters]
+type = "injection"
+
+[sampling]
+detector_frame_time = false
+detector_frame_sky = false
+
+[sampler]
+type = "lightning"
+backend = "jax"
+n_live = 512
+n_delete = 128
+steps = 896
+max_iter = 1000
+dlogz = 0.1
+
+[output]
+dir = "output/xphm"
+save_corner = false

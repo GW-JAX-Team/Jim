@@ -43,6 +43,16 @@ _PARAMETERS = (
 )
 
 
+def _turn_to_zero_phase(params: dict[str, FloatLike]) -> None:
+    """Set the reference phase to zero and turn the in-plane spins with it."""
+    turn = np.exp(1j * params.get("phase_c", 0.0))
+    params["phase_c"] = 0.0
+    for x, y in (("s1_x", "s1_y"), ("s2_x", "s2_y")):
+        if x in params and y in params:
+            spin = turn * (params[x] + 1j * params[y])
+            params[x], params[y] = float(spin.real), float(spin.imag)
+
+
 class ModeWaveform(NamedTuple):
     """Co-precessing modes, and the plus and cross factors that twist them into the sky frame."""
 
@@ -95,7 +105,9 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         waveform: The IMRPhenomXPHM waveform of ripple.
         reference_parameters: Parameters of the reference waveform, close to the best fit. All
             co-precessing modes must be present in it, so equal masses with equal spins along the
-            orbital angular momentum are refused.
+            orbital angular momentum are refused. With ``phase_marginalization``, a ``phase_c`` in
+            it is brought to zero by turning the in-plane spins, which keeps the signal the same
+            up to the averaged phase.
         fixed_parameters: Parameters held constant, as in
             [`TransientLikelihoodFD`][jimgw.core.single_event.likelihood.TransientLikelihoodFD].
         f_min: Minimum frequency, a number or one for each detector.
@@ -160,8 +172,13 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             )
         self.reference_parameters = dict(reference_parameters)
         if phase_marginalization:
-            self.reference_parameters["phase_c"] = 0.0
+            _turn_to_zero_phase(self.reference_parameters)
         apply_fixed_parameters(self.reference_parameters, fixed_parameters or {})
+        missing = [
+            name for name in _PARAMETERS if name not in self.reference_parameters
+        ]
+        if missing:
+            raise ValueError(f"The reference parameters {missing} are missing.")
         wrong = {
             name: self.reference_parameters[name]
             for name in _PARAMETERS

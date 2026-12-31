@@ -233,6 +233,7 @@ likelihood = ModeBinnedTransientLikelihoodFD(
 ```
 
 - **Reference parameters:** they must be close to the best fit, because the ratio to the reference has to be close to a straight line over each bin.
+  Equal masses with equal aligned spins are refused, because the waveform then lacks two of the modes.
 - **Phase:** `phase_marginalization=True` averages the likelihood numerically over a uniform `phase_c`, including the higher modes.
 - **Spins:** the sampled in-plane spins are then those at `phase_c = 0`.
   With the angles `theta_jn`, `phi_jl`, `tilt_1`, `tilt_2` and `phi_12`, the average holds for any prior on these angles.

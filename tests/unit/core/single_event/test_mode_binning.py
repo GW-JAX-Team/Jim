@@ -59,6 +59,11 @@ SCALES = {
 REFERENCE = {**TRUTH, "M_c": 28.03, "iota": 1.08, "t_c": 0.0041, "s1_y": -0.15}
 
 
+# Equal masses and equal aligned spins have no modes of odd order.
+SYMMETRIC = {**TRUTH, "eta": 0.25, "s1_x": 0.0, "s1_y": 0.0, "s1_z": 0.3}
+SYMMETRIC |= {"s2_x": 0.0, "s2_y": 0.0, "s2_z": 0.3}
+
+
 class Compiled(xphm.IMRPhenomXPHM):
     """The same waveform, compiled: without that each evaluation takes many seconds."""
 
@@ -250,9 +255,25 @@ def test_waveform_cache_and_given_edges(network):
         ({"waveform": RippleIMRPhenomD(f_ref=20.0)}, "needs IMRPhenomXPHM"),
         ({"detectors": get_ET(earth_rotation=True)}, "earth_rotation switched on"),
         ({"detectors": get_ET(finite_arm_length=True)}, "finite_arm_length switched"),
+        *(
+            ({"reference_parameters": {**TRUTH, name: bad}}, f"finite, got {{'{name}'")
+            for name in ("s1_x", "ra", "dec", "psi", "t_c")
+            for bad in (np.nan, np.inf)
+        ),
+        # A symmetric mass ratio above 1/4 is finite, but its waveform is not.
         pytest.param(
-            {"reference_parameters": {**TRUTH, "s1_x": np.nan}},
+            {"reference_parameters": {**TRUTH, "eta": 0.3}},
             "is not finite",
+            marks=pytest.mark.slow,
+        ),
+        pytest.param(
+            {"reference_parameters": {**TRUTH, "M_c": 3000.0}, "f_max": 25.0},
+            "is zero in the frequency range",
+            marks=pytest.mark.slow,
+        ),
+        pytest.param(
+            {"reference_parameters": SYMMETRIC},
+            r"modes \[\(2, 1\), \(3, 3\)\] are missing",
             marks=pytest.mark.slow,
         ),
         ({"bin_edges": [30.0]}, "at least two increasing"),
@@ -261,6 +282,7 @@ def test_waveform_cache_and_given_edges(network):
         ({"bin_edges": [30.0, 40.0], "epsilon": 0.1}, "at most one"),
         ({"epsilon": 0.0}, "finite positive"),
         ({"n_phases": 8}, "at least 16"),
+        ({"n_phases": 17.5}, "must be an integer"),
         (
             {"phase_marginalization": True, "fixed_parameters": {"phase_c": 0.0}},
             "phase_c fixed",
@@ -279,3 +301,19 @@ def test_inputs_that_are_refused(noise, change, message):
     } | change
     with pytest.raises((ValueError, TypeError), match=message):
         ModeBinnedTransientLikelihoodFD(**arguments)
+
+
+@pytest.mark.parametrize("bin_edges", [[30.0], [30.0, 2000.0]])
+def test_refused_bin_edges_leave_the_detectors_as_they_were(bin_edges):
+    """The data can still be changed after bin edges are refused."""
+    detectors, waveform = simulated((get_H1,), signal=False)
+    with pytest.raises(ValueError, match="'bin_edges' must"):
+        ModeBinnedTransientLikelihoodFD(
+            detectors,
+            waveform,
+            reference_parameters=REFERENCE,
+            f_min=F_MIN,
+            f_max=500.0,
+            bin_edges=bin_edges,
+        )
+    assert not detectors[0].is_frozen

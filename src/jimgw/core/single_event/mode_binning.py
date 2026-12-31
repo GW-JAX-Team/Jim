@@ -33,6 +33,12 @@ _ORDERS = np.array([m for _, m in MODES])
 _FIRST, _SECOND = np.triu_indices(len(MODES))
 # The binned ratios divide by the reference, so its magnitude is kept above these shares of its maximum.
 _MODE_FLOOR, _TWIST_FLOOR = 1e-6, 0.02
+# A reference mode below this share of the largest one is only rounding noise.
+_SMALLEST_MODE = 1e-10
+_PARAMETERS = (
+    *("M_c", "eta", "s1_x", "s1_y", "s1_z", "s2_x", "s2_y", "s2_z"),
+    *("d_L", "phase_c", "iota", "ra", "dec", "psi", "t_c"),
+)
 
 
 class ModeWaveform(NamedTuple):
@@ -85,7 +91,9 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
     Args:
         detectors: Ground-based detectors with data and power spectral densities.
         waveform: The IMRPhenomXPHM waveform of ripple.
-        reference_parameters: Parameters of the reference waveform, close to the best fit.
+        reference_parameters: Parameters of the reference waveform, close to the best fit. All
+            co-precessing modes must be present in it, so equal masses with equal spins along the
+            orbital angular momentum are refused.
         fixed_parameters: Parameters held constant, as in
             [`TransientLikelihoodFD`][jimgw.core.single_event.likelihood.TransientLikelihoodFD].
         f_min: Minimum frequency, a number or one for each detector.
@@ -131,12 +139,26 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
                 f"'epsilon' must be a finite positive number, got {epsilon!r}."
             )
         # A sum over fewer phases than this aliases the harmonics up to the fourth.
-        if n_phases < 16:
-            raise ValueError(f"'n_phases' must be at least 16, got {n_phases!r}.")
+        if not isinstance(n_phases, (int, np.integer)) or n_phases < 16:
+            raise ValueError(
+                f"'n_phases' must be an integer of at least 16, got {n_phases!r}."
+            )
         if phase_marginalization and "phase_c" in (fixed_parameters or {}):
             raise ValueError(
                 "Cannot have phase_c fixed while marginalizing over phase_c"
             )
+        self.reference_parameters = dict(reference_parameters)
+        if phase_marginalization:
+            self.reference_parameters["phase_c"] = 0.0
+        apply_fixed_parameters(self.reference_parameters, fixed_parameters or {})
+        wrong = {
+            name: self.reference_parameters[name]
+            for name in _PARAMETERS
+            if not np.isfinite(self.reference_parameters[name])
+        }
+        if wrong:
+            raise ValueError(f"The reference parameters must be finite, got {wrong}.")
+        self._epsilon, self._bin_edges = epsilon, bin_edges
         super().__init__(
             detectors,
             waveform,
@@ -148,20 +170,7 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         self._f_ref = float(waveform.f_ref)
         angles = 2 * np.pi * np.arange(n_phases) / n_phases
         self._turns = jnp.exp(1j * np.arange(1, _ORDERS.max() + 1)[:, None] * angles)
-
-        frequencies = np.unique(
-            np.concatenate([np.asarray(f) for f in self.detector_frequencies])
-        )
-        self.frequencies = jnp.asarray(frequencies)
-        indices = self._edge_indices(frequencies, epsilon, bin_edges)
-        self.n_bins = len(indices) - 1
-        self.freq_grid = self.frequencies[indices]
-
-        self.reference_parameters = dict(reference_parameters)
-        if phase_marginalization:
-            self.reference_parameters["phase_c"] = 0.0
-        apply_fixed_parameters(self.reference_parameters, self.fixed_parameters)
-        self._summaries = self._summarize(detectors, frequencies, indices)
+        self._summaries = self._summarize(detectors)
         logger.info("Built mode-by-mode binning with %d bins", self.n_bins)
 
     @property
@@ -182,6 +191,21 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
     # ------------------------------------------------------------------
     # Construction of the bins
     # ------------------------------------------------------------------
+
+    def _prepare_detector_frequency_selections(
+        self,
+        f_min: Optional[float | dict[str, float]],
+        f_max: Optional[float | dict[str, float]],
+    ) -> None:
+        """Select the frequencies and place the bins, before the detectors are frozen."""
+        super()._prepare_detector_frequency_selections(f_min, f_max)
+        frequencies = np.unique(
+            np.concatenate([np.asarray(f) for f in self.detector_frequencies])
+        )
+        self._edges = self._edge_indices(frequencies, self._epsilon, self._bin_edges)
+        self.n_bins = len(self._edges) - 1
+        self.frequencies = jnp.asarray(frequencies)
+        self.freq_grid = self.frequencies[self._edges]
 
     @staticmethod
     def _edge_indices(
@@ -221,19 +245,32 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             )
         return indices
 
-    def _summarize(
-        self,
-        detectors: Sequence[GroundBased2G],
-        frequencies: np.ndarray,
-        edges: np.ndarray,
-    ) -> tuple[_Summary, ...]:
+    def _summarize(self, detectors: Sequence[GroundBased2G]) -> tuple[_Summary, ...]:
         """Sum the products of the data and the reference modes over each bin."""
         params = self.reference_parameters
+        frequencies, edges = np.asarray(self.frequencies), self._edges
         reference = jax.jit(self._mode_waveform)(self.frequencies, params)
         if not all(np.isfinite(np.asarray(x)).all() for x in reference):
             raise ValueError(
                 "The waveform of the reference parameters is not finite in the frequency "
                 f"range of the likelihood. Check the reference parameters {params}."
+            )
+        largest = np.abs(np.asarray(reference.modes)).max(axis=1)
+        if largest.max() == 0:
+            raise ValueError(
+                "The waveform of the reference parameters is zero in the frequency range of "
+                f"the likelihood. Check the reference parameters {params}."
+            )
+        missing = [
+            mode
+            for mode, size in zip(MODES, largest, strict=True)
+            if size < _SMALLEST_MODE * largest.max()
+        ]
+        if missing:
+            raise ValueError(
+                f"The modes {missing} are missing in the waveform of the reference parameters, "
+                "as for equal masses with equal aligned spins. Choose a reference with "
+                f"slightly unequal masses, not {params}."
             )
         modes = _lift(np.asarray(reference.modes), _MODE_FLOOR)
         # The last sample belongs to the last bin.

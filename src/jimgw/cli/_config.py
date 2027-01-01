@@ -945,17 +945,20 @@ class PipelineConfig(BaseModel):
 
         Only then is the average over the phase of the modes one over ``phase_c``.
         """
+        fixed = self.likelihood.fixed_parameters
         for label in ("s1", "s2"):
-            for name in (f"{label}_x", f"{label}_y"):
-                if name in self.prior.root or self.likelihood.fixed_parameters.get(
-                    name
-                ):
+            pair = (f"{label}_x", f"{label}_y")
+            # Only a spin with both in-plane components at zero stays as it is.
+            aligned = all(fixed.get(name) == 0 for name in pair)
+            for name in pair:
+                if name in self.prior.root or (name in fixed and not aligned):
                     raise ValueError(
                         f"phase_marginalization with mode_binning cannot be used with {name}: "
                         "the prior must not change when both in-plane spins turn by the same "
                         "angle. Use the spin angles 'theta_jn', 'phi_jl', 'tilt_1', 'tilt_2', "
                         "'phi_12', 'a_1' and 'a_2', or a 'uniform_sphere' prior for each spin, "
-                        "or sample phase_c."
+                        "or sample phase_c. A spin may have both in-plane components fixed "
+                        "to zero."
                     )
             azimuth = self.prior.root.get(f"{label}_phi")
             if azimuth is not None and not (

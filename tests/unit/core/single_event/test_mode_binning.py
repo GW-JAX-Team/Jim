@@ -419,6 +419,49 @@ def test_a_missing_reference_parameter_is_refused(noise):
         )
 
 
+@pytest.mark.parametrize(
+    ("fixed", "name"),
+    [
+        ({"s1_x": 0.0}, "s1_x"),
+        ({"s2_y": 0.0}, "s2_y"),
+        ({"s1_x": 0.0, "s1_y": 0.2}, "s1_y"),
+        ({"s1_x": 0.0, "s1_y": 0.0, "s2_x": 0.1}, "s2_x"),
+        ({"s2_x": 0.0, "s2_y": lambda p: p["s1_y"]}, "s2_y"),
+    ],
+)
+def test_the_average_refuses_a_fixed_in_plane_spin(noise, fixed, name):
+    detectors, waveform = noise
+    with pytest.raises(ValueError, match=f"{name} fixed"):
+        ModeBinnedTransientLikelihoodFD(
+            detectors,
+            waveform,
+            reference_parameters=REFERENCE,
+            fixed_parameters=fixed,
+            phase_marginalization=True,
+        )
+
+
+@pytest.mark.slow
+def test_the_average_accepts_a_spin_fixed_to_the_axis():
+    """The fixed components fill the reference, and the other spin still turns."""
+    detectors, waveform = simulated((get_H1,), signal=False)
+    reference = {k: v for k, v in REFERENCE.items() if k not in ("s1_x", "s1_y")}
+    reference["phase_c"] = 0.7
+    expected = dict(reference)
+    _turn_to_zero_phase(expected)
+    likelihood = ModeBinnedTransientLikelihoodFD(
+        detectors,
+        waveform,
+        reference_parameters=reference,
+        fixed_parameters={"s1_x": 0.0, "s1_y": 0.0},
+        f_min=F_MIN,
+        f_max=500.0,
+        phase_marginalization=True,
+    )
+    assert expected["s2_x"] != reference["s2_x"]
+    assert likelihood.reference_parameters == expected | {"s1_x": 0.0, "s1_y": 0.0}
+
+
 def test_compiled_kernel_needs_a_compiler(monkeypatch):
     mode_binning_native.check_platform()
     monkeypatch.setattr(mode_binning_native.shutil, "which", lambda name: None)

@@ -1186,6 +1186,8 @@ def test_the_xphm_template_selects_mode_binning():
         ),
         ("likelihood.mode_binning", {"compiled": True}, "reference_parameters"),
         ("likelihood.fixed_parameters", {"s1_x": 0.3}, "s1_x"),
+        ("likelihood.fixed_parameters", {"s1_x": 0.0}, "s1_x"),
+        ("likelihood.fixed_parameters", {"s2_x": 0.0, "s2_y": 0.1}, "s2_x"),
     ],
 )
 def test_mode_binning_refuses(path, value, message):
@@ -1232,6 +1234,16 @@ def test_the_averaged_phase_needs_a_prior_that_does_not_change_with_a_turn(
     raw["likelihood"]["phase_marginalization"] = False
     raw["prior"]["phase_c"] = _FULL_PERIOD
     PipelineConfig.model_validate(raw)
+
+
+def test_the_averaged_phase_accepts_aligned_spins():
+    raw = _spins(s1_z=_BOX, s2_z=_BOX)
+    zeros = dict.fromkeys(("s1_x", "s1_y", "s2_x", "s2_y"), 0.0)
+    raw["likelihood"]["fixed_parameters"] = zeros
+    PipelineConfig.model_validate(raw)
+    del zeros["s2_y"]
+    with pytest.raises(ValidationError, match="phase_marginalization.*s2_x"):
+        PipelineConfig.model_validate(raw)
 
 
 def test_the_averaged_phase_accepts_spins_on_a_sphere():

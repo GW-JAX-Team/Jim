@@ -43,11 +43,35 @@ _PARAMETERS = (
 )
 
 
+_IN_PLANE = (("s1_x", "s1_y"), ("s2_x", "s2_y"))
+
+
+def _fixed_in_plane_spin(fixed_parameters: FixedParameters) -> Optional[str]:
+    """Return a fixed spin component that changes when the in-plane spins turn.
+
+    A turn leaves a spin as it is only if both of its in-plane components are zero.
+    """
+    for pair in _IN_PLANE:
+        values = [fixed_parameters.get(name) for name in pair]
+        if values == [None, None]:
+            continue
+        for name, value in zip(pair, values, strict=True):
+            if value is not None and (callable(value) or value != 0):
+                return name
+        if None in values:
+            return pair[1 - values.index(None)]
+    return None
+
+
 def _turn_to_zero_phase(params: dict[str, FloatLike]) -> None:
-    """Set the reference phase to zero and turn the in-plane spins with it."""
+    """Set the reference phase to zero and turn the in-plane spins with it.
+
+    A spin without both in-plane components stays as it is. The class then refuses the
+    reference, unless both components are fixed to zero.
+    """
     turn = np.exp(1j * params.get("phase_c", 0.0))
     params["phase_c"] = 0.0
-    for x, y in (("s1_x", "s1_y"), ("s2_x", "s2_y")):
+    for x, y in _IN_PLANE:
         if x in params and y in params:
             spin = turn * (params[x] + 1j * params[y])
             params[x], params[y] = float(spin.real), float(spin.imag)
@@ -99,6 +123,8 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
     - With Cartesian spins, it is the average over ``phase_c`` only if the prior does not change
       when both in-plane spins turn by the same angle. A box in ``s1_x`` and ``s1_y`` is not
       such a prior. The class cannot check this.
+    - An in-plane spin component in ``fixed_parameters`` is refused, unless both components of
+      that spin are fixed to zero.
 
     Args:
         detectors: Ground-based detectors with data and power spectral densities.
@@ -170,6 +196,14 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             raise ValueError(
                 "Cannot have phase_c fixed while marginalizing over phase_c"
             )
+        if phase_marginalization:
+            name = _fixed_in_plane_spin(fixed_parameters or {})
+            if name is not None:
+                raise ValueError(
+                    f"Cannot have {name} fixed while marginalizing over phase_c, unless both "
+                    "in-plane components of that spin are fixed to zero: the average over "
+                    "the phase turns the in-plane spins."
+                )
         self.reference_parameters = dict(reference_parameters)
         if phase_marginalization:
             _turn_to_zero_phase(self.reference_parameters)

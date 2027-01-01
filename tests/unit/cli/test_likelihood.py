@@ -4,12 +4,14 @@ from pathlib import Path
 
 import pytest
 
-from jimgw.cli._config import LikelihoodConfig
+from jimgw.cli import _likelihood
+from jimgw.cli._config import InjectionDataConfig, LikelihoodConfig
 from jimgw.cli._likelihood import build_likelihood
 from jimgw.core.constants import EARTH_RADIUS_LIGHT_S
 from jimgw.core.prior import CombinePrior, UniformPrior
 from jimgw.core.single_event.data import Data, PowerSpectrum
 from jimgw.core.single_event.detector import get_H1, get_L1
+from jimgw.core.single_event.helpers import to_likelihood_space
 from jimgw.core.single_event.likelihood import (
     HeterodynedTransientLikelihoodFD,
     MultibandedTransientLikelihoodFD,
@@ -205,3 +207,62 @@ class TestMultibandTimeWindowFromTheDetectorTimePrior:
                 detectors,
                 prior=self.prior(2.5),
             )
+
+
+@pytest.mark.parametrize("averaged", [True, False])
+@pytest.mark.parametrize("kind", ["provided", "injection"])
+def test_mode_binning_settings_are_passed_on(monkeypatch, detectors, kind, averaged):
+    class Recorder:
+        """Keep the arguments: the class itself is tested with its own unit tests."""
+
+        n_bins = 7
+
+        def __init__(self, **settings):
+            self.settings = settings
+
+    monkeypatch.setattr(_likelihood, "ModeBinnedTransientLikelihoodFD", Recorder)
+    injected = {**REFERENCE_PARAMETERS, "phase_c": 0.7, "q": 0.8}
+    del injected["eta"]
+    data = InjectionDataConfig(
+        detectors=["H1", "L1"],
+        trigger_time=GPS_TIME,
+        duration=4.0,
+        sampling_frequency=2048.0,
+        zero_noise=True,
+        injection_parameters=injected,
+    )
+    reference = {"type": kind}
+    if kind == "provided":
+        reference["values"] = REFERENCE_PARAMETERS
+    config = LikelihoodConfig.model_validate(
+        {
+            "f_min": 20.0,
+            "f_max": 512.0,
+            "fixed_parameters": {"psi": 0.3},
+            "phase_marginalization": averaged,
+            "mode_binning": {
+                "epsilon": 0.1,
+                "n_phases": 64,
+                "compiled": True,
+                "reference_parameters": reference,
+            },
+        }
+    )
+    waveform = RippleIMRPhenomD(f_ref=20.0)
+    likelihood = build_likelihood(config, detectors, waveform, None, [], data)
+    expected = to_likelihood_space(injected, detectors, waveform)
+    assert expected["eta"] == pytest.approx(0.8 / 1.8**2)
+    assert likelihood.settings == {
+        "detectors": detectors,
+        "waveform": waveform,
+        "reference_parameters": REFERENCE_PARAMETERS
+        if kind == "provided"
+        else expected,
+        "fixed_parameters": {"psi": 0.3},
+        "f_min": 20.0,
+        "f_max": 512.0,
+        "epsilon": 0.1,
+        "phase_marginalization": averaged,
+        "n_phases": 64,
+        "compiled": True,
+    }

@@ -9,6 +9,7 @@ import pytest
 import tomli_w
 from pydantic import ValidationError
 
+import jimgw.cli
 from jimgw.cli._config import (
     CLIDistanceMargConfig,
     CLIHeterodynedConfig,
@@ -1121,3 +1122,131 @@ def test_psd_source_rejects_unknown_detector_mapping_keys(field):
     }
     with pytest.raises(ValidationError, match=f"{field} has unknown detector names"):
         FileDataConfig.model_validate(_et_file_config(**fields))
+
+
+# ---------------------------------------------------------------------------
+# Mode-by-mode binning
+# ---------------------------------------------------------------------------
+
+_XPHM_TEMPLATE = (
+    Path(jimgw.cli.__file__).parent / "templates" / "lightning-xphm.toml"
+).read_text()
+
+
+def _changed(path, value):
+    """Return the configuration of the XPHM template with one entry replaced."""
+    raw = tomllib.loads(_XPHM_TEMPLATE)
+    *tables, last = path.split(".")
+    table = raw
+    for key in tables:
+        table = table[key]
+    table[last] = value
+    return raw
+
+
+def test_the_xphm_template_selects_mode_binning():
+    cfg = PipelineConfig.model_validate(tomllib.loads(_XPHM_TEMPLATE))
+    binning = cfg.likelihood.mode_binning
+    assert binning is not None and binning.compiled
+    assert (binning.epsilon, binning.n_phases) == (None, 1024)
+    assert isinstance(binning.reference_parameters, CLIInjectionRefParams)
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "message"),
+    [
+        ("waveform.approximant", "IMRPhenomPv2", "waveform.approximant"),
+        ("likelihood.heterodyne", {}, "heterodyne cannot"),
+        ("likelihood.multiband", {}, "multiband cannot"),
+        ("likelihood.time_marginalization", {}, "time_marginalization cannot"),
+        (
+            "likelihood.distance_marginalization",
+            {"distance_prior": {"d_L": {"type": "uniform", "min": 1.0, "max": 2.0}}},
+            "distance_marginalization cannot",
+        ),
+        ("data.earth_rotation", True, "earth_rotation"),
+        ("data.finite_arm_length", True, "finite_arm_length"),
+        (
+            "data",
+            {
+                "type": "gwosc",
+                "detectors": ["H1", "L1"],
+                "trigger_time": 1126259462.4,
+                "duration": 4.0,
+                "psd_duration": 1024.0,
+            },
+            "requires data.type = 'injection'",
+        ),
+        ("likelihood.mode_binning.epsilon", 0.0, "epsilon"),
+        ("likelihood.mode_binning.n_phases", 15, "n_phases"),
+        (
+            "likelihood.mode_binning.reference_parameters",
+            {"type": "optimizer"},
+            "'provided', 'injection'",
+        ),
+        ("likelihood.mode_binning", {"compiled": True}, "reference_parameters"),
+        ("likelihood.fixed_parameters", {"s1_x": 0.3}, "s1_x"),
+        ("likelihood.fixed_parameters", {"s1_x": 0.0}, "s1_x"),
+        ("likelihood.fixed_parameters", {"s2_x": 0.0, "s2_y": 0.1}, "s2_x"),
+    ],
+)
+def test_mode_binning_refuses(path, value, message):
+    with pytest.raises(ValidationError, match=message):
+        PipelineConfig.model_validate(_changed(path, value))
+
+
+def _spins(**priors):
+    """Return the XPHM template with other priors on the spins."""
+    raw = tomllib.loads(_XPHM_TEMPLATE)
+    for name in ("phi_jl", "tilt_1", "tilt_2", "phi_12", "a_1", "a_2", "theta_jn"):
+        del raw["prior"][name]
+    raw["prior"] |= {"iota": {"type": "sine"}, **priors}
+    return raw
+
+
+_BOX = {"type": "uniform", "min": -0.5, "max": 0.5}
+_SPHERE = {"type": "uniform_sphere"}
+_SIZE = {"type": "uniform", "min": 0.0, "max": 0.9}
+
+
+@pytest.mark.parametrize(
+    ("priors", "name"),
+    [
+        ({"s1_x": _BOX, "s1_y": _BOX, "s2_z": _BOX}, "s1_x"),
+        ({"s1_z": _BOX, "s2_y": _BOX}, "s2_y"),
+        (
+            {
+                "s1": _SPHERE,
+                "s2_mag": _SIZE,
+                "s2_theta": {"type": "sine"},
+                "s2_phi": {"type": "uniform", "min": 0.0, "max": 3.0},
+            },
+            "s2_phi",
+        ),
+    ],
+)
+def test_the_averaged_phase_needs_a_prior_that_does_not_change_with_a_turn(
+    priors, name
+):
+    raw = _spins(**priors)
+    with pytest.raises(ValidationError, match=f"phase_marginalization.*{name}"):
+        PipelineConfig.model_validate(raw)
+    raw["likelihood"]["phase_marginalization"] = False
+    raw["prior"]["phase_c"] = _FULL_PERIOD
+    PipelineConfig.model_validate(raw)
+
+
+def test_the_averaged_phase_accepts_aligned_spins():
+    raw = _spins(s1_z=_BOX, s2_z=_BOX)
+    zeros = dict.fromkeys(("s1_x", "s1_y", "s2_x", "s2_y"), 0.0)
+    raw["likelihood"]["fixed_parameters"] = zeros
+    PipelineConfig.model_validate(raw)
+    del zeros["s2_y"]
+    with pytest.raises(ValidationError, match="phase_marginalization.*s2_x"):
+        PipelineConfig.model_validate(raw)
+
+
+def test_the_averaged_phase_accepts_spins_on_a_sphere():
+    explicit = {"s2_mag": _SIZE, "s2_theta": {"type": "sine"}, "s2_phi": _FULL_PERIOD}
+    PipelineConfig.model_validate(_spins(s1=_SPHERE, s2=_SPHERE))
+    PipelineConfig.model_validate(_spins(s1=_SPHERE, **explicit))

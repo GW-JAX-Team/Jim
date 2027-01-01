@@ -514,6 +514,12 @@ HeterodynedRefParams = Annotated[
 ]
 
 
+ModeBinningRefParams = Annotated[
+    Union[CLIProvidedRefParams, CLIInjectionRefParams],
+    Discriminator("type"),
+]
+
+
 class CLIHeterodynedConfig(BaseModel):
     """Enable the relative-binning (heterodyne) likelihood.
 
@@ -571,6 +577,21 @@ class CLIMultibandedConfig(BaseModel):
     min_banding_duration: float = Field(default=0.0, ge=0.0)
 
 
+class CLIModeBinningConfig(BaseModel):
+    """Enable the mode-by-mode relative binning of IMRPhenomXPHM.
+
+    When present, ``ModeBinnedTransientLikelihoodFD`` is used instead of
+    ``TransientLikelihoodFD``.  The reference must be given, or taken from the
+    injection: there is no search for it.
+    """
+
+    model_config = {"extra": "forbid", "allow_inf_nan": False}
+    epsilon: Optional[float] = Field(default=None, gt=0.0)
+    n_phases: int = Field(default=1024, ge=16, strict=True)
+    compiled: bool = False
+    reference_parameters: ModeBinningRefParams
+
+
 class LikelihoodConfig(BaseModel):
     model_config = {"extra": "forbid", "allow_inf_nan": False}
     f_min: float = Field(gt=0.0)
@@ -581,6 +602,7 @@ class LikelihoodConfig(BaseModel):
     distance_marginalization: Optional[CLIDistanceMargConfig] = None
     heterodyne: Optional[CLIHeterodynedConfig] = None
     multiband: Optional[CLIMultibandedConfig] = None
+    mode_binning: Optional[CLIModeBinningConfig] = None
 
     # ------------------------------------------------------------------
     # Validation
@@ -623,6 +645,15 @@ class LikelihoodConfig(BaseModel):
             raise ValueError(
                 "time_marginalization cannot be used with heterodyne likelihood"
             )
+        if self.mode_binning is not None:
+            for name in (
+                "heterodyne",
+                "multiband",
+                "time_marginalization",
+                "distance_marginalization",
+            ):
+                if getattr(self, name) is not None:
+                    raise ValueError(f"{name} cannot be used with mode_binning")
         if self.multiband is not None:
             if self.time_marginalization is not None:
                 raise ValueError(
@@ -881,3 +912,60 @@ class PipelineConfig(BaseModel):
                 "data.type = 'injection'"
             )
         return self
+
+    @model_validator(mode="after")
+    def _validate_mode_binning(self) -> "PipelineConfig":
+        mode_binning = self.likelihood.mode_binning
+        if mode_binning is None:
+            return self
+        if self.waveform.approximant != "IMRPhenomXPHM":
+            raise ValueError(
+                "likelihood.mode_binning needs waveform.approximant = 'IMRPhenomXPHM', "
+                f"got {self.waveform.approximant!r}"
+            )
+        for option in ("earth_rotation", "finite_arm_length"):
+            if getattr(self.data, option):
+                raise ValueError(
+                    f"likelihood.mode_binning cannot be used with data.{option} = true"
+                )
+        if (
+            mode_binning.reference_parameters.type == "injection"
+            and self.data.type != "injection"
+        ):
+            raise ValueError(
+                "mode_binning.reference_parameters.type = 'injection' requires "
+                "data.type = 'injection'"
+            )
+        if self.likelihood.phase_marginalization:
+            self._check_turned_spins()
+        return self
+
+    def _check_turned_spins(self) -> None:
+        """Require a prior that stays the same when both in-plane spins turn together.
+
+        Only then is the average over the phase of the modes one over ``phase_c``.
+        """
+        fixed = self.likelihood.fixed_parameters
+        for label in ("s1", "s2"):
+            pair = (f"{label}_x", f"{label}_y")
+            # Only a spin with both in-plane components at zero stays as it is.
+            aligned = all(fixed.get(name) == 0 for name in pair)
+            for name in pair:
+                if name in self.prior.root or (name in fixed and not aligned):
+                    raise ValueError(
+                        f"phase_marginalization with mode_binning cannot be used with {name}: "
+                        "the prior must not change when both in-plane spins turn by the same "
+                        "angle. Use the spin angles 'theta_jn', 'phi_jl', 'tilt_1', 'tilt_2', "
+                        "'phi_12', 'a_1' and 'a_2', or a 'uniform_sphere' prior for each spin, "
+                        "or sample phase_c. A spin may have both in-plane components fixed "
+                        "to zero."
+                    )
+            azimuth = self.prior.root.get(f"{label}_phi")
+            if azimuth is not None and not (
+                isinstance(azimuth, UniformSpec)
+                and np.isclose(azimuth.max - azimuth.min, 2 * np.pi)
+            ):
+                raise ValueError(
+                    f"phase_marginalization with mode_binning needs a prior on {label}_phi that "
+                    "is uniform over 2 pi. Change it, or sample phase_c."
+                )

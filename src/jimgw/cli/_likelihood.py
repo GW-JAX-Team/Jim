@@ -28,9 +28,23 @@ from jimgw.core.single_event.marginalization import (
     PhaseMarginalization,
     TimeMarginalization,
 )
+from jimgw.core.single_event.mode_binning import ModeBinnedTransientLikelihoodFD
 from jimgw.core.transforms import NtoMTransform
 
 logger = logging.getLogger(__name__)
+
+
+def _injection_reference(
+    data_cfg: DataConfig, ifos: list[GroundBased2G], waveform: Waveform
+) -> dict[str, float]:
+    """Return the injection parameters in likelihood space."""
+    if not isinstance(data_cfg, InjectionDataConfig):
+        raise TypeError(
+            "reference_parameters.type='injection' requires data.type='injection'."
+        )
+    reference = to_likelihood_space(data_cfg.injection_parameters, ifos, waveform)
+    logger.info("Using injection parameters as reference: %s", reference)
+    return reference
 
 
 def build_likelihood(
@@ -44,16 +58,19 @@ def build_likelihood(
     TransientLikelihoodFD,
     HeterodynedTransientLikelihoodFD,
     MultibandedTransientLikelihoodFD,
+    ModeBinnedTransientLikelihoodFD,
 ]:
     """Build a likelihood from the validated likelihood config.
 
     Uses ``HeterodynedTransientLikelihoodFD`` when ``cfg.heterodyne`` is set,
-    otherwise falls back to ``TransientLikelihoodFD``.  ``prior`` and
+    ``MultibandedTransientLikelihoodFD`` with ``cfg.multiband`` and
+    ``ModeBinnedTransientLikelihoodFD`` with ``cfg.mode_binning``, otherwise falls
+    back to ``TransientLikelihoodFD``.  ``prior`` and
     ``likelihood_transforms`` are required for the heterodyne case (the optimizer
     needs them to find reference parameters).
 
-    ``data_cfg`` is only used when ``cfg.heterodyne.reference_parameters.type =
-    "injection"`` — it must be an ``InjectionDataConfig`` in that case.
+    ``data_cfg`` is only used when ``reference_parameters.type = "injection"`` in one
+    of these tables — it must be an ``InjectionDataConfig`` in that case.
     """
     marginalizations: list[Marginalization] = []
     if cfg.phase_marginalization:
@@ -109,18 +126,7 @@ def build_likelihood(
         elif isinstance(ref_cfg, CLIProvidedRefParams):
             reference_params = ref_cfg.values
         elif isinstance(ref_cfg, CLIInjectionRefParams):
-            if not isinstance(data_cfg, InjectionDataConfig):
-                raise TypeError(
-                    "Heterodyne reference_parameters.type='injection' requires "
-                    "data.type='injection'."
-                )
-            reference_params = to_likelihood_space(
-                data_cfg.injection_parameters, ifos, waveform
-            )
-            logger.info(
-                "Using injection parameters as heterodyne reference: %s",
-                reference_params,
-            )
+            reference_params = _injection_reference(data_cfg, ifos, waveform)
 
         likelihood = HeterodynedTransientLikelihoodFD(
             detectors=ifos,
@@ -143,6 +149,32 @@ def build_likelihood(
             cfg.f_min,
             cfg.f_max,
             likelihood.n_bins,
+        )
+        return likelihood
+
+    if cfg.mode_binning is not None:
+        binning = cfg.mode_binning
+        given = binning.reference_parameters
+        likelihood = ModeBinnedTransientLikelihoodFD(
+            detectors=ifos,
+            waveform=waveform,
+            reference_parameters=given.values
+            if isinstance(given, CLIProvidedRefParams)
+            else _injection_reference(data_cfg, ifos, waveform),
+            fixed_parameters=fixed_params,
+            f_min=cfg.f_min,
+            f_max=cfg.f_max,
+            epsilon=binning.epsilon,
+            phase_marginalization=cfg.phase_marginalization,
+            n_phases=binning.n_phases,
+            compiled=binning.compiled,
+        )
+        logger.info(
+            "Built mode-by-mode likelihood: f_min=%.1f, f_max=%.1f, n_bins=%d, compiled=%s",
+            cfg.f_min,
+            cfg.f_max,
+            likelihood.n_bins,
+            binning.compiled,
         )
         return likelihood
 

@@ -135,7 +135,8 @@ def _weigh_samples(
     weights = np.exp(change - top)
     efficiency = float(weights.sum() ** 2 / (len(weights) * (weights**2).sum()))
     shift = float(top + np.log(weights.mean()))
-    distance = np.abs(change)
+    # JSON has no infinity, which a likelihood of zero would give.
+    distance = np.abs(change[np.isfinite(change)])
     diagnostics.update(
         binning_efficiency=efficiency,
         binning_log_Z_change=shift,

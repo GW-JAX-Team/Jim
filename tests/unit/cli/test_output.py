@@ -234,7 +234,12 @@ def _write(tmp_path, error, likelihood, count=1000):
         model_dump=lambda **options: {},
     )
     write_outputs(jim, cfg)
-    found = json.loads((tmp_path / "run" / "diagnostics.json").read_text())
+    text = (tmp_path / "run" / "diagnostics.json").read_text()
+
+    def refuse(name):
+        raise ValueError(f"{name} is not valid JSON")
+
+    found = json.loads(text, parse_constant=refuse)
     return found, dict(np.load(tmp_path / "run" / "samples.npz"))
 
 
@@ -278,6 +283,7 @@ def test_samples_without_likelihood_on_every_frequency_are_dropped(tmp_path, cap
     np.testing.assert_allclose(found["binning_efficiency"], 0.75)
     np.testing.assert_allclose(found["log_Z"], 1.5 + np.log(0.75))
     assert found["checked_largest_difference"] == 0.0
+    assert found["binning_largest_difference"] == 0.0
     assert "Do not use" not in caplog.text
 
 

@@ -58,6 +58,7 @@ def test_a_short_run_writes_samples(tmp_path):
     diagnostics = json.loads((tmp_path / "output" / "diagnostics.json").read_text())
     assert diagnostics["n_likelihood_evaluations"] == 8 + 2 * 8
     assert np.isfinite(diagnostics["log_Z"])
+    assert diagnostics["binning_largest_difference"] >= 0
     with np.load(tmp_path / "output" / "samples.npz") as samples:
         assert set(raw["prior"]) <= set(samples)
         assert "phase_c" not in samples

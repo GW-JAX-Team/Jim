@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Optional
 
 import corner
+import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
@@ -13,9 +14,13 @@ import tomli_w
 
 from jimgw.core.single_event.detector import GroundBased2G
 from jimgw.core.single_event.helpers import to_likelihood_space
+from jimgw.core.single_event.mode_binning import ModeBinnedTransientLikelihoodFD
 from jimgw.core.transforms import BijectiveTransform, NtoMTransform
 
 logger = logging.getLogger(__name__)
+
+# Samples compared with the likelihood on every frequency, and the largest difference without a warning.
+_CHECKED_SAMPLES, _BINNING_LIMIT = 256, 0.5
 
 
 def write_outputs(jim, cfg) -> None:
@@ -50,6 +55,8 @@ def write_outputs(jim, cfg) -> None:
     diag_json = out_dir / "diagnostics.json"
     diag_data: dict = {"versions": _collect_versions(cfg.sampler.type)}
     diag_data.update({k: np.asarray(v).item() for k, v in scalar_diag.items()})
+    if isinstance(jim.likelihood, ModeBinnedTransientLikelihoodFD):
+        diag_data.update(_check_binning(jim, samples))
     with open(diag_json, "w") as f:
         json.dump(diag_data, f, indent=2)
     logger.info("Saved diagnostics to %s", diag_json)
@@ -81,6 +88,43 @@ def write_outputs(jim, cfg) -> None:
             else None
         )
         _save_corner(out_dir, samples, cfg.output.corner_parameters, truths)
+
+
+def _check_binning(jim, samples: dict[str, np.ndarray]) -> dict[str, float]:
+    """Compare random samples with the likelihood on every frequency, and warn if the bins are not accurate."""
+    stored = samples["log_likelihood"]
+    count = min(_CHECKED_SAMPLES, len(stored))
+    pick = np.random.default_rng(0).choice(len(stored), count, replace=False)
+    points = {
+        name: jnp.asarray(samples[name][pick]) for name in jim.prior_parameter_names
+    }
+
+    def every_frequency(point):
+        for transform in jim.likelihood_transforms:
+            point = transform.forward(point)
+        return jim.likelihood.evaluate_every_frequency(point)
+
+    try:
+        exact = np.asarray(jax.jit(lambda x: jax.lax.map(every_frequency, x))(points))
+    except Exception as exc:  # noqa: BLE001 - output generation must not fail a run
+        logger.warning("Could not check the error of the frequency bins: %s", exc)
+        return {}
+    difference = np.abs(stored[pick] - exact)
+    largest = float(difference.max())
+    # A difference that is not a number has to give the warning too.
+    if not largest <= _BINNING_LIMIT:
+        logger.warning(
+            "The frequency bins are not accurate enough: for %d samples, the log likelihood "
+            "differs by up to %.3g from that on every frequency. Do not use these results. "
+            "Choose reference parameters closer to the best fit, or a smaller epsilon.",
+            count,
+            largest,
+        )
+    return {
+        "binning_checked_samples": count,
+        "binning_median_difference": float(np.median(difference)),
+        "binning_largest_difference": largest,
+    }
 
 
 def _injection_truths_in_prior_space(

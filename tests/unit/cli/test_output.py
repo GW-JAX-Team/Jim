@@ -1,7 +1,10 @@
-"""Tests for the corner plot of the CLI: the truth markers of an injection and the parameters plotted."""
+"""Tests for the outputs of the CLI: the corner plot, and the check of the frequency bins."""
 
+import json
 import logging
+from types import SimpleNamespace
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -9,7 +12,11 @@ from jimgw.cli._config import PipelineConfig
 from jimgw.cli._data import build_data
 from jimgw.cli._jim import build_jim
 from jimgw.cli._likelihood import build_likelihood
-from jimgw.cli._output import _injection_truths_in_prior_space, _save_corner
+from jimgw.cli._output import (
+    _injection_truths_in_prior_space,
+    _save_corner,
+    write_outputs,
+)
 from jimgw.cli._prior import build_prior
 from jimgw.cli._waveform import build_waveform
 from jimgw.core.single_event.helpers import (
@@ -17,6 +24,7 @@ from jimgw.core.single_event.helpers import (
     get_default_periodic,
     get_default_sample_transforms,
 )
+from jimgw.core.single_event.mode_binning import ModeBinnedTransientLikelihoodFD
 from jimgw.core.single_event.time_utils import (
     greenwich_mean_sidereal_time as compute_gmst,
 )
@@ -180,3 +188,79 @@ class TestCornerParameters:
 def test_the_corner_plot_is_written(tmp_path, names):
     _save_corner(tmp_path, TestCornerParameters._samples(), names)
     assert (tmp_path / "corner.png").exists()
+
+
+class _Binned(ModeBinnedTransientLikelihoodFD):
+    """A binned likelihood without data, with a known value on every frequency."""
+
+    def __init__(self, fails=False):
+        self._fails = fails
+
+    def evaluate_every_frequency(self, params):
+        if self._fails:
+            raise RuntimeError("no memory")
+        return -params["doubled"]
+
+
+class _Double:
+    """A transform from the prior to the parameter of the likelihood."""
+
+    def forward(self, point):
+        return {"doubled": 2 * point["x"]}
+
+
+def _write(tmp_path, error, likelihood, count=1000):
+    """Write the outputs of a run with one parameter, whose binned values have the given errors."""
+    x = np.linspace(0.0, 1.0, count)
+    jim = SimpleNamespace(
+        likelihood=likelihood,
+        likelihood_transforms=[_Double()],
+        prior_parameter_names=("x",),
+        get_samples=lambda n_samples: {"x": x, "log_likelihood": -2 * x + error},
+        get_diagnostics=lambda: {"log_Z": jnp.asarray(1.5)},
+    )
+    output = SimpleNamespace(
+        dir=tmp_path / "run", overwrite=False, n_samples=0, save_corner=False
+    )
+    cfg = SimpleNamespace(
+        output=output,
+        sampler=SimpleNamespace(type="lightning"),
+        model_dump=lambda **options: {},
+    )
+    write_outputs(jim, cfg)
+    return json.loads((tmp_path / "run" / "diagnostics.json").read_text())
+
+
+@pytest.mark.parametrize(
+    ("error", "warned"), [(0.49, False), (-0.49, False), (0.51, True), (-0.51, True)]
+)
+def test_the_error_of_the_bins_is_reported(tmp_path, caplog, error, warned):
+    """A difference above 0.5 from the likelihood on every frequency gives a warning."""
+    found = _write(tmp_path, error, _Binned())
+    assert found["log_Z"] == 1.5
+    assert found["binning_checked_samples"] == 256
+    np.testing.assert_allclose(found["binning_largest_difference"], abs(error))
+    np.testing.assert_allclose(found["binning_median_difference"], abs(error))
+    assert ("not accurate enough" in caplog.text) == warned
+
+
+def test_a_value_that_is_not_a_number_gives_the_warning(tmp_path, caplog):
+    _write(tmp_path, np.nan, _Binned())
+    assert "not accurate enough" in caplog.text
+
+
+def test_the_check_of_the_bins_cannot_fail_a_run(tmp_path, caplog):
+    found = _write(tmp_path, 0.0, _Binned(fails=True))
+    assert found["log_Z"] == 1.5
+    assert "binning_largest_difference" not in found
+    assert "Could not check the error of the frequency bins: no memory" in caplog.text
+
+
+def test_a_short_run_checks_all_its_samples(tmp_path):
+    found = _write(tmp_path, 0.1, _Binned(), count=10)
+    assert found["binning_checked_samples"] == 10
+
+
+def test_other_likelihoods_have_no_check_of_the_bins(tmp_path):
+    found = _write(tmp_path, 9.0, SimpleNamespace())
+    assert not [name for name in found if name.startswith("binning")]

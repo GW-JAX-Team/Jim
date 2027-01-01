@@ -800,6 +800,7 @@ values = { M_c = 28.0, eta = 0.234, s1_x = 0.4, s1_y = -0.2, s1_z = 0.3, s2_x = 
 ```
 
 - **Reference:** it must be close to the best fit, because the bins are accurate only near it. There is no search for it. `values` are in likelihood space, with `eta` and Cartesian spins.
+- **Check after the run:** up to 256 random samples are evaluated again on every frequency. `diagnostics.json` holds the median and the largest difference of the log likelihood, `binning_median_difference` and `binning_largest_difference`. Above 0.5, Jim logs a warning. Do not use such a run: choose a reference closer to the best fit or a smaller `epsilon`.
 - **Averaged phase:** `phase_marginalization = true` needs a prior that does not change when both in-plane spins turn by the same angle. Use the spin angles as in the profile, a `uniform_sphere` prior for each spin, or its magnitude and angles with a uniform `s1_phi` or `s2_phi` over 2π. Priors on `s1_x`, `s1_y`, `s2_x` or `s2_y` are refused. So are fixed values of them, unless both components of that spin are fixed to zero.
 - **Not supported:** `heterodyne`, `multiband`, time and distance marginalisation, `earth_rotation` and `finite_arm_length`.
 

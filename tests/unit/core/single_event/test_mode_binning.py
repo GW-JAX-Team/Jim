@@ -192,6 +192,53 @@ def test_sampled_phase_matches_the_unbinned_likelihood(
     assert binned.n_bins == every if count == 2 else binned.n_bins < 0.6 * every
 
 
+# The first reference has the masses and spins of the best point of a search for GW150914. With it,
+# the log likelihood was wrong by more than 1 while each mode used the given reference.
+# In the second one, the spins along the orbital angular momentum cancel the effect of the unequal
+# masses on the (2, 1) mode at about 130 Hz. That never gave a large error.
+VANISHING = {
+    "nearly equal masses": {
+        "eta": 0.24996520244617734,
+        "s1_x": -0.26187046870329234,
+        "s1_y": -0.6357717731125918,
+        "s1_z": -0.4290578876448558,
+        "s2_x": -0.08491772121961853,
+        "s2_y": 0.025374463381170206,
+        "s2_z": 0.320488050757002,
+    },
+    "unequal spins": {"eta": 0.7 / 1.7**2, "s1_z": 0.31, "s2_z": -0.31},
+}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case", VANISHING)
+def test_a_vanishing_mode_of_the_reference(network, pair, case):
+    """The binned value stays accurate if a mode of the given reference passes through zero."""
+    detectors, waveform = network
+    names = ("H1", "L1")
+    binned = ModeBinnedTransientLikelihoodFD(
+        detectors[:2],
+        waveform,
+        reference_parameters={**REFERENCE, **VANISHING[case]},
+        phase_marginalization=True,
+        n_phases=PHASES,
+        f_min=F_MIN,
+        f_max={name: F_MAX[name] for name in names},
+    )
+    exact, evaluate = pair[0], jax.jit(binned.evaluate)
+    points, rng = near_the_truth(12, seed=5), np.random.default_rng(6)
+    q = rng.uniform(0.6, 1.0, 12)
+    points["eta"] = q / (1 + q) ** 2
+    points = [{k: v[i] for k, v in points.items()} for i in range(12)]
+    expected = [average(exact, lambda phase, p=p: turned(p, phase)) for p in points]
+    found = [evaluate(p) for p in points]
+    np.testing.assert_allclose(found, expected, rtol=0.0, atol=0.1)
+    # The value without bins is that of the other class.
+    every = jax.jit(binned.evaluate_every_frequency)
+    found = [every(p) for p in points]
+    np.testing.assert_allclose(found, expected, rtol=0.0, atol=1e-6)
+
+
 @pytest.mark.slow
 def test_averaged_phase_turns_the_spins(pair):
     """The average equals that over phase_c with turning spins, and not with fixed ones."""

@@ -37,6 +37,8 @@ _FIRST, _SECOND = np.triu_indices(len(MODES))
 _MODE_FLOOR, _TWIST_FLOOR = 1e-6, 0.02
 # A reference mode below this share of the largest one is only rounding noise.
 _SMALLEST_MODE = 1e-10
+# Mass ratios of other references for a mode, and the number of signals that decide between them.
+_OTHER_RATIOS, _TRIALS = (0.9, 0.8, 0.6), 24
 _PARAMETERS = (
     *("M_c", "eta", "s1_x", "s1_y", "s1_z", "s2_x", "s2_y", "s2_z"),
     *("d_L", "phase_c", "iota", "ra", "dec", "psi", "t_c"),
@@ -105,12 +107,59 @@ def _lift(
     return unit * (size + share * size.max(axis=1, keepdims=True))
 
 
+def _mass_ratio(eta: float) -> float:
+    """Return the mass ratio of at most one for a symmetric mass ratio."""
+    root = np.sqrt(max(1 - 4 * eta, 0.0))
+    return float((1 - root) / (1 + root))
+
+
+def _other_references(params: Mapping[str, FloatLike]) -> list[dict[str, FloatLike]]:
+    """Return the reference and variants of it with less equal masses or without spins."""
+    own = _mass_ratio(float(params["eta"]))
+    ratios = [own, *(q for q in _OTHER_RATIOS if q < own)]
+    no_spins = {name: 0.0 for name in _PARAMETERS if name.startswith(("s1_", "s2_"))}
+    return [
+        {**params, **({} if q == own else {"eta": q / (1 + q) ** 2}), **spins}
+        for spins in ({}, no_spins)
+        for q in ratios
+    ]
+
+
+def _trial_signals(params: Mapping[str, FloatLike]) -> list[dict[str, FloatLike]]:
+    """Return signals with the chirp mass and effective spin of the reference, but other masses and spins."""
+    rng = np.random.default_rng(0)
+    own = _mass_ratio(float(params["eta"]))
+    chi = (float(params["s1_z"]) + own * float(params["s2_z"])) / (1 + own)
+    signals = []
+    for _ in range(_TRIALS):
+        q = rng.uniform(0.4, 1.0)
+        second = rng.uniform(-0.7, 0.7)
+        first = np.clip(chi * (1 + q) - q * second, -0.85, 0.85)
+        signal = {**params, "eta": q / (1 + q) ** 2}
+        for i, along in ((1, first), (2, second)):
+            size = np.sqrt(0.9**2 - along**2) * rng.uniform()
+            angle = rng.uniform(0, 2 * np.pi)
+            signal |= {
+                f"s{i}_x": size * np.cos(angle),
+                f"s{i}_y": size * np.sin(angle),
+                f"s{i}_z": along,
+            }
+        signals.append(signal)
+    return signals
+
+
 class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
     r"""Relative-binning likelihood of IMRPhenomXPHM that bins each co-precessing mode separately.
 
     The ratio of two precessing waveforms with higher modes is not smooth in frequency, but
     the ratio of each co-precessing mode in a detector is. The method follows
     Narola et al. (2023), arXiv:2308.12140.
+
+    **Reference of each mode.** A mode of the reference can nearly vanish or pass through zero,
+    for example the modes of odd order at nearly equal masses. The ratio to it is then not
+    smooth. Each mode therefore takes its reference from the given parameters or from a variant
+    with less equal masses or without spins, whichever gives the smallest interpolation error
+    for a fixed set of signals with the same chirp mass and effective spin.
 
     **Average over the reference phase.** With ``phase_marginalization``, the likelihood is
     averaged over a uniform reference phase. Each co-precessing mode of order $m$ then turns by
@@ -232,7 +281,10 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         self._f_ref = float(waveform.f_ref)
         angles = 2 * np.pi * np.arange(n_phases) / n_phases
         self._turns = jnp.exp(1j * np.arange(1, _ORDERS.max() + 1)[:, None] * angles)
-        self._summaries = self._summarize(detectors)
+        self._sources = tuple(detectors)
+        self._reference = self._choose_reference()
+        self._summaries = self._summarize(self._edges)
+        self._all_summaries: Optional[tuple[_Summary, ...]] = None
         self._kernel = self._build_kernel() if compiled else None
         logger.info("Built mode-by-mode binning with %d bins", self.n_bins)
 
@@ -308,11 +360,26 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             )
         return indices
 
-    def _summarize(self, detectors: Sequence[GroundBased2G]) -> tuple[_Summary, ...]:
-        """Sum the products of the data and the reference modes over each bin."""
+    def _detector_weight(self, index: int) -> np.ndarray:
+        """Return four times the frequency step over the noise, and zero outside the range of a detector."""
+        own, _, psd = self.detector_data_in_frequency_range(index)
+        weight = np.zeros(len(self.frequencies))
+        place = np.searchsorted(np.asarray(self.frequencies), np.asarray(own))
+        weight[place] = 4 * float(self.df) / np.asarray(psd)
+        return weight
+
+    def _choose_reference(self) -> ModeWaveform:
+        """Return the waveform of the reference, with a reference for each mode that does not vanish."""
         params = self.reference_parameters
         frequencies, edges = np.asarray(self.frequencies), self._edges
-        reference = jax.jit(self._mode_waveform)(self.frequencies, params)
+        compiled = jax.jit(self._mode_waveform)
+
+        def waveform(signal: Mapping[str, FloatLike]) -> ModeWaveform:
+            # Parameters of one type for all signals, so that it is compiled only once.
+            point = {k: jnp.asarray(signal[k], dtype=float) for k in _PARAMETERS}
+            return compiled(self.frequencies, point)
+
+        reference = waveform(params)
         if not all(np.isfinite(np.asarray(x)).all() for x in reference):
             raise ValueError(
                 "The waveform of the reference parameters is not finite in the frequency "
@@ -335,7 +402,49 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
                 "as for equal masses with equal aligned spins. Choose a reference with "
                 f"slightly unequal masses, not {params}."
             )
-        modes = _lift(np.asarray(reference.modes), _MODE_FLOOR)
+        others = _other_references(params)
+        modes = [np.asarray(reference.modes)]
+        modes += [np.asarray(waveform(x).modes) for x in others[1:]]
+        candidates = np.stack([_lift(x, _MODE_FLOOR) for x in modes])
+        weight = sum(self._detector_weight(i) for i in range(len(self.detectors)))
+        power = np.abs(candidates) ** 2 * weight
+        owner = np.clip(
+            np.searchsorted(edges, np.arange(len(frequencies)), side="right") - 1,
+            0,
+            len(edges) - 2,
+        )
+        offset = (frequencies - frequencies[edges[owner]]) / np.diff(
+            frequencies[edges]
+        )[owner]
+        total, used = np.zeros(candidates.shape[:2]), 0
+        for signal in _trial_signals(params):
+            found = np.asarray(waveform(signal).modes)
+            if not np.isfinite(found).all():
+                continue
+            ratio = found / candidates
+            left, right = ratio[..., edges[owner]], ratio[..., edges[owner + 1]]
+            error = np.abs(ratio - left - offset * (right - left)) ** 2 * power
+            # The mean of the logarithm, so that no single signal decides.
+            total += np.log(error.sum(axis=-1) + np.finfo(float).tiny)
+            used += 1
+        best = np.zeros(len(MODES), dtype=int)
+        if used:
+            total = np.where(np.isfinite(total), total, np.inf)
+            best = np.argmin(total, axis=0)
+        for mode, k in zip(MODES, best, strict=True):
+            if k:
+                logger.info(
+                    "The reference of the mode %s has the mass ratio %.3f%s",
+                    mode,
+                    _mass_ratio(float(others[k]["eta"])),
+                    " and no spins" if k >= len(others) // 2 else "",
+                )
+        return reference._replace(modes=candidates[best, np.arange(len(MODES))])
+
+    def _summarize(self, edges: np.ndarray) -> tuple[_Summary, ...]:
+        """Sum the products of the data and the reference modes over each bin."""
+        params, reference = self.reference_parameters, self._reference
+        frequencies, modes = np.asarray(self.frequencies), np.asarray(reference.modes)
         # The last sample belongs to the last bin.
         starts = edges[:-1]
         owner = np.clip(
@@ -347,14 +456,11 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             frequencies[edges]
         )[owner]
         summaries = []
-        for i, detector in enumerate(detectors):
-            own, strain, psd = (
+        for i, detector in enumerate(self._sources):
+            own, strain, _ = (
                 np.asarray(x) for x in self.detector_data_in_frequency_range(i)
             )
-            # Frequencies outside the range of this detector have no weight.
-            place = np.searchsorted(frequencies, own)
-            weight = np.zeros(len(frequencies))
-            weight[place] = 4 * float(self.df) / psd
+            place, weight = np.searchsorted(frequencies, own), self._detector_weight(i)
             weighted = np.zeros(len(frequencies), dtype=complex)
             weighted[place] = strain.conj() * weight[place]
             sky = {"p": reference.plus, "c": reference.cross}
@@ -468,7 +574,31 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
     def _evaluate(self, params: Mapping[str, FloatLike]) -> FloatScalar:
         if self._kernel is not None:
             return self._kernel(params)
-        return self._from_modes(params, self._mode_waveform(self.freq_grid, params))
+        waveform = self._mode_waveform(self.freq_grid, params)
+        return self._from_modes(params, waveform, self.freq_grid, self._summaries)
+
+    def evaluate_every_frequency(self, params: Mapping[str, FloatLike]) -> FloatScalar:
+        """Evaluate the likelihood without bins, to measure the error of the binned value.
+
+        It is much slower than ``evaluate`` and does not use the compiled kernel.
+
+        Args:
+            params: Parameters as for ``evaluate``.
+
+        Returns:
+            FloatScalar: The log likelihood from the waveform at every frequency.
+        """
+        prepared = self._prepare_parameters(params)
+        waveform = self._mode_waveform(self.frequencies, prepared)
+        # Between neighbouring frequencies nothing is interpolated.
+        if self._all_summaries is None:
+            # The sums must be numbers, also if this function is being traced.
+            with jax.ensure_compile_time_eval():
+                every = np.arange(len(self.frequencies))
+                self._all_summaries = self._summarize(every)
+        return self._from_modes(
+            prepared, waveform, self.frequencies, self._all_summaries
+        )
 
     def _generate_waveform(self, params: Mapping[str, FloatLike]) -> ModeWaveform:
         """Return the waveform at the bin edges, at a distance of 1 Mpc."""
@@ -478,17 +608,22 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         self, params: Mapping[str, FloatLike], waveform_cache: ModeWaveform
     ) -> FloatScalar:
         modes = waveform_cache.modes / params["d_L"]
-        return self._from_modes(params, waveform_cache._replace(modes=modes))
+        waveform = waveform_cache._replace(modes=modes)
+        return self._from_modes(params, waveform, self.freq_grid, self._summaries)
 
     def _from_modes(
-        self, params: Mapping[str, FloatLike], waveform: ModeWaveform
+        self,
+        params: Mapping[str, FloatLike],
+        waveform: ModeWaveform,
+        edges: Float[Array, " n_edges"],
+        summaries: tuple[_Summary, ...],
     ) -> FloatScalar:
-        """Return the log likelihood of a waveform at the bin edges."""
+        """Return the log likelihood of a waveform at the edges of the summarized bins."""
         matches = jnp.zeros(len(MODES), dtype=complex)
         products = jnp.zeros(len(_FIRST), dtype=complex)
         sky = {"p": waveform.plus, "c": waveform.cross}
-        for detector, summary in zip(self.detectors, self._summaries, strict=True):
-            strain = waveform.modes * detector.fd_response(self.freq_grid, sky, params)
+        for detector, summary in zip(self.detectors, summaries, strict=True):
+            strain = waveform.modes * detector.fd_response(edges, sky, params)
             ratio = strain / summary.reference
             # The ratio is a straight line over each bin.
             left, slope = ratio[:, :-1], jnp.diff(ratio, axis=1)

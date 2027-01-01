@@ -114,7 +114,30 @@ def test_invalid_scores_and_periodic_indices():
     key = jax.random.key(42)
     with pytest.raises(ValueError, match="scalar"):
         make_sampler(log_likelihood_fn=lambda x: x).sample(key, points)
-    with pytest.raises(ValueError, match="finite initial"):
+    with pytest.raises(ValueError, match="one that is finite"):
         make_sampler(log_likelihood_fn=lambda x: jnp.log(-x[0])).sample(key, points)
     with pytest.raises(ValueError, match="stalled"):
         make_sampler(log_likelihood_fn=lambda x: x[0] * 0.0).sample(key, points)
+
+
+def test_live_points_may_have_zero_likelihood():
+    """The density 2x above 0.3 and zero below has the evidence 0.91, also if live points start below."""
+    sampler = build_sampler(
+        LightningConfig(n_live=512, n_delete=64, steps=40, max_iter=200),
+        n_dims=1,
+        log_prior_fn=prior,
+        log_likelihood_fn=lambda x: jnp.where(x[0] > 0.3, likelihood(x), -jnp.inf),
+        log_posterior_fn=likelihood,
+    )
+    points = jax.random.uniform(jax.random.key(1), (512, 1))
+    assert (points < 0.3).sum() > 100
+    sampler.sample(jax.random.key(2), points)
+    samples, diagnostics = sampler.get_samples(), sampler.get_diagnostics()
+    assert samples["samples"].min() > 0.3
+    np.testing.assert_allclose(diagnostics["log_Z"], np.log(0.91), atol=0.06)
+    mean = 2 / 3 * (1 - 0.3**3) / 0.91
+    np.testing.assert_allclose(samples["samples"].mean(), mean, atol=0.03)
+    with pytest.raises(ValueError, match="one that is finite"):
+        make_sampler(log_likelihood_fn=lambda x: x[0] - jnp.inf).sample(
+            jax.random.key(42), points[:32]
+        )

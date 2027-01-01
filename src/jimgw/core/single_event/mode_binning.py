@@ -17,6 +17,7 @@ from ripplegw.waveforms.cbc.IMRPhenomX.IMRPhenomXPHM import (
     _coprecessing_modes,
     _twist_modes,
     apply_polarization_rotation,
+    msa_angles_fail,
 )
 
 from jimgw.core.single_event import mode_binning_native as native
@@ -161,6 +162,10 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
     with less equal masses or without spins, whichever gives the smallest interpolation error
     for a fixed set of signals with the same chirp mass and effective spin.
 
+    **Binaries without precession angles.** For about 0.2% of binaries with isotropic spins, the
+    angles of IMRPhenomXPHM have no usable solution. The likelihood is zero there. LALSimulation
+    finds the same binaries and changes to other angles instead.
+
     **Average over the reference phase.** With ``phase_marginalization``, the likelihood is
     averaged over a uniform reference phase. Each co-precessing mode of order $m$ then turns by
     $e^{i m \phi}$, while the direction of the observer relative to the spins stays fixed.
@@ -284,6 +289,7 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         self._sources = tuple(detectors)
         self._reference = self._choose_reference()
         self._summaries = self._summarize(self._edges)
+        self._every_frequency: Optional[Callable[..., Array]] = None
         self._all_summaries: Optional[tuple[_Summary, ...]] = None
         self._kernel = self._build_kernel() if compiled else None
         logger.info("Built mode-by-mode binning with %d bins", self.n_bins)
@@ -523,15 +529,26 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             return tuple(jnp.stack([x.real, x.imag], axis=1).ravel() for x in values)
 
         name = native.build(strain, binary, len(_PARAMETERS), self._f_ref)
-        # Without the average, the kernel takes the one phase that turns nothing.
-        turns = self._turns if self.phase_marginalization else jnp.ones((4, 1), complex)
-        tables = native.tables(self.freq_grid, self._summaries, turns)
+        self._kernel_name = name
+        tables = self._kernel_tables(self.freq_grid, self._summaries)
 
         def evaluate(params: Mapping[str, FloatLike]) -> FloatScalar:
-            point = jnp.stack([jnp.asarray(params[k], float) for k in _PARAMETERS])
-            return native.evaluate(name, point, *tables)
+            return native.evaluate(name, self._point(params), *tables)
 
         return evaluate
+
+    @staticmethod
+    def _point(params: Mapping[str, FloatLike]) -> Float[Array, " n_parameters"]:
+        """Return the parameters in the order of the kernel."""
+        return jnp.stack([jnp.asarray(params[k], float) for k in _PARAMETERS])
+
+    def _kernel_tables(
+        self, edges: Float[Array, " n_edges"], summaries: tuple[_Summary, ...]
+    ) -> tuple[np.ndarray, ...]:
+        """Return the tables of the kernel for the edges of the summarized bins."""
+        # Without the average, the kernel takes the one phase that turns nothing.
+        turns = self._turns if self.phase_marginalization else jnp.ones((4, 1), complex)
+        return native.tables(edges, summaries, turns)
 
     @staticmethod
     def _binary(params: Mapping[str, FloatLike]) -> tuple[FloatLike, ...]:
@@ -590,15 +607,49 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         """
         prepared = self._prepare_parameters(params)
         waveform = self._mode_waveform(self.frequencies, prepared)
-        # Between neighbouring frequencies nothing is interpolated.
+        return self._from_modes(
+            prepared, waveform, self.frequencies, self._summaries_without_bins()
+        )
+
+    def _summaries_without_bins(self) -> tuple[_Summary, ...]:
+        """Return the sums for bins between neighbouring frequencies, where nothing is interpolated."""
         if self._all_summaries is None:
             # The sums must be numbers, also if this function is being traced.
             with jax.ensure_compile_time_eval():
                 every = np.arange(len(self.frequencies))
                 self._all_summaries = self._summarize(every)
-        return self._from_modes(
-            prepared, waveform, self.frequencies, self._all_summaries
-        )
+        return self._all_summaries
+
+    def evaluate_samples_every_frequency(
+        self, samples: Mapping[str, Array]
+    ) -> np.ndarray:
+        """Evaluate the likelihood of many points without bins.
+
+        It uses the compiled kernel if there is one.
+
+        Args:
+            samples: Parameters as for ``evaluate``, each an array with one value for each point.
+
+        Returns:
+            np.ndarray: The log likelihood of each point.
+        """
+        if self._every_frequency is None:
+            one = self.evaluate_every_frequency
+            self._every_frequency = jax.jit(lambda points: jax.lax.map(one, points))
+            if self._kernel is not None:
+                name = self._kernel_name
+                # Given as arguments, the large tables do not become constants of the compiled function.
+                tables = self._kernel_tables(
+                    self.frequencies, self._summaries_without_bins()
+                )
+
+                def compiled(point: Mapping[str, Array], *given: Array) -> Array:
+                    prepared = self._prepare_parameters(point)
+                    return native.evaluate(name, self._point(prepared), *given)
+
+                over = jax.jit(jax.vmap(compiled, in_axes=(0, *[None] * len(tables))))
+                self._every_frequency = lambda points: over(points, *tables)
+        return np.asarray(self._every_frequency(dict(samples)))
 
     def _generate_waveform(self, params: Mapping[str, FloatLike]) -> ModeWaveform:
         """Return the waveform at the bin edges, at a distance of 1 Mpc."""
@@ -638,8 +689,10 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
             )
         # Each pair of different modes occurs twice in the power of the signal.
         products = jnp.where(_FIRST == _SECOND, 0.5, 1.0) * products
+        refused = msa_angles_fail(*self._binary(params), self._f_ref)
         if not self.phase_marginalization:
-            return jnp.sum(matches.real) - jnp.sum(products.real)
+            value = jnp.sum(matches.real) - jnp.sum(products.real)
+            return jnp.where(refused, -jnp.inf, value)
         # At a phase phi the log likelihood is a sum of the harmonics 0 to 4 of phi.
         step = _ORDERS[_SECOND] - _ORDERS[_FIRST]
         constant = -jnp.sum(jnp.where(step == 0, products.real, 0.0))
@@ -647,4 +700,5 @@ class ModeBinnedTransientLikelihoodFD(SingleEventLikelihood):
         harmonics = harmonics.at[_ORDERS - 1].add(matches)
         harmonics = harmonics.at[step[step > 0] - 1].add(-products[step > 0])
         values = constant + (harmonics @ self._turns).real
-        return jax.scipy.special.logsumexp(values) - jnp.log(len(values))
+        average = jax.scipy.special.logsumexp(values) - jnp.log(len(values))
+        return jnp.where(refused, -jnp.inf, average)

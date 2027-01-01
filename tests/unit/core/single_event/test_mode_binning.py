@@ -67,6 +67,13 @@ SYMMETRIC = {**TRUTH, "eta": 0.25, "s1_x": 0.0, "s1_y": 0.0, "s1_z": 0.3}
 SYMMETRIC |= {"s2_x": 0.0, "s2_y": 0.0, "s2_z": 0.3}
 
 
+# A binary for which IMRPhenomXPHM has no usable precession angles.
+REFUSED = {"M_c": 17.48385098872788, "eta": 0.17497299446581446}
+REFUSED |= {"s1_x": 0.06040637387592876, "s1_y": -0.060971215699233874}
+REFUSED |= {"s1_z": -0.07046989952558672, "s2_x": 0.15231131565577988}
+REFUSED |= {"s2_y": 0.6823636876645965, "s2_z": -0.32584551531075856}
+
+
 class Compiled(xphm.IMRPhenomXPHM):
     """The same waveform, compiled: without that each evaluation takes many seconds."""
 
@@ -392,15 +399,31 @@ def test_compiled_kernel_matches_the_portable_code(network, averaged, fixed):
         points["ra"] = points["ra"] - 0.1
     # No waveform at a distance of zero, so neither version has a finite value there.
     points["d_L"][5] = 0.0
+    # No precession angles for this binary, so its likelihood is zero.
+    for name, value in REFUSED.items():
+        points[name][7] = value
     expected = np.asarray(jax.lax.map(portable.evaluate, points))
     found = np.asarray(jax.jit(jax.vmap(compiled.evaluate))(points))
     assert not np.isfinite(expected[5]) and not np.isfinite(found[5])
-    good = np.arange(11) != 5
+    assert expected[7] == -np.inf and found[7] == -np.inf
+    good = ~np.isin(np.arange(11), [5, 7])
     assert expected[good].max() > 50
     np.testing.assert_allclose(found[good], expected[good], rtol=0.0, atol=1e-3)
     single = compiled.evaluate({k: v[3] for k, v in points.items()})
     # The points of a batch share the nodes of the interpolation, so this is not exact.
     np.testing.assert_allclose(single, found[3], rtol=0.0, atol=1e-4)
+    # Both versions also agree on every frequency, where the value is not that of the bins.
+    expected, found = (
+        x.evaluate_samples_every_frequency(points) for x in (portable, compiled)
+    )
+    assert expected[7] == -np.inf and found[7] == -np.inf
+    np.testing.assert_allclose(found[good], expected[good], rtol=0.0, atol=1e-3)
+    assert (
+        np.abs(
+            found[good] - np.asarray(jax.vmap(compiled.evaluate)(points))[good]
+        ).max()
+        > 2e-3
+    )
 
 
 def test_compiled_kernel_needs_a_cpu_and_double_precision(noise, monkeypatch):

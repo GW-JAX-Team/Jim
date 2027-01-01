@@ -14,6 +14,9 @@ from jimgw.samplers.lightning import engine
 from jimgw.samplers.periodic import to_unit_cube_stepper
 from jimgw.samplers.unit_cube import validate_unit_cube_prior
 
+# Log likelihood that stands for -inf in the live points. Its exponential is zero.
+_ZERO_LIKELIHOOD = -1e300
+
 
 class LightningSampler(Sampler):
     """Sample a JAX likelihood with differential-evolution replacement walks.
@@ -81,8 +84,14 @@ class LightningSampler(Sampler):
             )
         points = points.astype(np.float64, copy=False)
         levels = jax.jit(self._evaluate)(points)
-        if not np.isfinite(np.asarray(levels)).all():
-            raise ValueError("Lightning requires finite initial log likelihoods")
+        first = np.asarray(levels)
+        if not (first < np.inf).all() or not np.isfinite(first).any():
+            raise ValueError(
+                "Lightning requires initial log likelihoods that are finite or -inf, and one "
+                "that is finite"
+            )
+        # Zero likelihood takes the smallest level. The level has to be finite for the stopping rule.
+        levels = jnp.maximum(levels, _ZERO_LIKELIHOOD)
         post_key, walk_key = random.split(rng_key)
         counts = np.full(cfg.max_iter, cfg.steps, dtype=np.int32)
         run = engine.kernel(

@@ -108,7 +108,7 @@ def tables(
 
 
 def evaluate(
-    name: str, point: Float[Array, " n_parameters"], *arrays: np.ndarray
+    name: str, point: Float[Array, " n_parameters"], *arrays: np.ndarray | Array
 ) -> FloatScalar:
     """Return the log likelihood of one point. ``vmap`` passes the whole batch in one call."""
     call = jax.ffi.ffi_call(

@@ -19,8 +19,10 @@ from jimgw.core.transforms import BijectiveTransform, NtoMTransform
 
 logger = logging.getLogger(__name__)
 
-# Samples compared with the likelihood on every frequency, and the largest difference without a warning.
-_CHECKED_SAMPLES, _BINNING_LIMIT = 256, 0.5
+# Samples compared with the portable likelihood, and the largest difference without a warning.
+_CHECKED_SAMPLES, _LARGEST_DIFFERENCE = 256, 0.5
+# Smallest efficiency of the weights that correct the error of the frequency bins without a warning.
+_LOWEST_EFFICIENCY = 0.4
 
 
 def write_outputs(jim, cfg) -> None:
@@ -38,8 +40,16 @@ def write_outputs(jim, cfg) -> None:
         logger.info("Removed existing output directory: %s", out_dir)
     out_dir.mkdir(parents=True)
 
-    # Samples
+    # Samples and diagnostics
     samples = jim.get_samples(n_samples=cfg.output.n_samples)
+    diagnostics = jim.get_diagnostics()
+    scalar_diag = {
+        k: np.asarray(v).item() for k, v in diagnostics.items() if np.ndim(v) == 0
+    }
+    array_diag = {k: v for k, v in diagnostics.items() if np.ndim(v) > 0}
+    if isinstance(jim.likelihood, ModeBinnedTransientLikelihoodFD):
+        samples = _weigh_samples(jim, samples, scalar_diag)
+        scalar_diag.update(_check_samples(jim, samples))
     samples_path = out_dir / "samples.npz"
     # NumPy's stubs do not model dynamically named arrays unpacked as kwargs.
     np.savez(samples_path, **{k: np.asarray(v) for k, v in samples.items()})  # ty: ignore[invalid-argument-type]
@@ -47,16 +57,9 @@ def write_outputs(jim, cfg) -> None:
         "Saved %d samples to %s", next(iter(samples.values())).shape[0], samples_path
     )
 
-    # Diagnostics
-    diagnostics = jim.get_diagnostics()
-    scalar_diag = {k: v for k, v in diagnostics.items() if np.asarray(v).ndim == 0}
-    array_diag = {k: v for k, v in diagnostics.items() if np.asarray(v).ndim > 0}
-
     diag_json = out_dir / "diagnostics.json"
     diag_data: dict = {"versions": _collect_versions(cfg.sampler.type)}
-    diag_data.update({k: np.asarray(v).item() for k, v in scalar_diag.items()})
-    if isinstance(jim.likelihood, ModeBinnedTransientLikelihoodFD):
-        diag_data.update(_check_binning(jim, samples))
+    diag_data.update(scalar_diag)
     with open(diag_json, "w") as f:
         json.dump(diag_data, f, indent=2)
     logger.info("Saved diagnostics to %s", diag_json)
@@ -90,41 +93,101 @@ def write_outputs(jim, cfg) -> None:
         _save_corner(out_dir, samples, cfg.output.corner_parameters, truths)
 
 
-def _check_binning(jim, samples: dict[str, np.ndarray]) -> dict[str, float]:
-    """Compare random samples with the likelihood on every frequency, and warn if the bins are not accurate."""
+def _likelihood_points(jim, samples: dict[str, np.ndarray]) -> dict[str, jax.Array]:
+    """Return samples in the parameters of the likelihood."""
+
+    def transform(point):
+        for step in jim.likelihood_transforms:
+            point = step.forward(point)
+        return point
+
+    points = {
+        name: jnp.asarray(samples[name], float) for name in jim.prior_parameter_names
+    }
+    return jax.jit(jax.vmap(transform))(points)
+
+
+def _weigh_samples(
+    jim, samples: dict[str, np.ndarray], diagnostics: dict
+) -> dict[str, np.ndarray]:
+    """Correct the samples for the error of the frequency bins, and return them with equal weights.
+
+    Each sample gets the ratio of its likelihoods on every frequency and with the bins as its weight.
+    The samples are then drawn again by weight, and the evidence and the effective sample size change with them.
+    """
+    binned = samples["log_likelihood"]
+    try:
+        exact = jim.likelihood.evaluate_samples_every_frequency(
+            _likelihood_points(jim, samples)
+        )
+    except Exception as exc:  # noqa: BLE001 - output generation must not fail a run
+        logger.warning("Could not correct the error of the frequency bins: %s", exc)
+        return samples
+    change = exact - binned
+    # A likelihood of zero on every frequency is a valid weight of zero.
+    if not (change < np.inf).all() or not np.isfinite(change).any():
+        logger.warning(
+            "The likelihood on every frequency is not a number for some samples. "
+            "The samples are not corrected. Do not use these results."
+        )
+        return samples
+    top = change.max()
+    weights = np.exp(change - top)
+    efficiency = float(weights.sum() ** 2 / (len(weights) * (weights**2).sum()))
+    shift = float(top + np.log(weights.mean()))
+    distance = np.abs(change)
+    diagnostics.update(
+        binning_efficiency=efficiency,
+        binning_log_Z_change=shift,
+        binning_median_difference=float(np.median(distance)),
+        binning_largest_difference=float(distance.max()),
+    )
+    if "log_Z" in diagnostics:
+        diagnostics["log_Z"] += shift
+    if "ess" in diagnostics:
+        diagnostics["ess"] *= efficiency
+    if efficiency < _LOWEST_EFFICIENCY:
+        logger.warning(
+            "The frequency bins are not accurate enough: their error costs all but %.0f%% of the "
+            "samples. Do not use these results. Choose reference parameters closer to the best "
+            "fit, or a smaller epsilon.",
+            100 * efficiency,
+        )
+    # Equal steps through the sum of the weights copy each sample about as often as its weight says.
+    rng = np.random.default_rng(0)
+    steps = (np.arange(len(weights)) + rng.random()) / len(weights)
+    total = np.cumsum(weights)
+    chosen = np.searchsorted(total / total[-1], steps, side="right")
+    chosen = rng.permutation(np.minimum(chosen, np.flatnonzero(weights)[-1]))
+    return {
+        name: x[chosen] for name, x in (samples | {"log_likelihood": exact}).items()
+    }
+
+
+def _check_samples(jim, samples: dict[str, np.ndarray]) -> dict[str, float]:
+    """Compare random samples with the portable likelihood on every frequency, and warn if they differ."""
     stored = samples["log_likelihood"]
     count = min(_CHECKED_SAMPLES, len(stored))
     pick = np.random.default_rng(0).choice(len(stored), count, replace=False)
-    points = {
-        name: jnp.asarray(samples[name][pick]) for name in jim.prior_parameter_names
-    }
-
-    def every_frequency(point):
-        for transform in jim.likelihood_transforms:
-            point = transform.forward(point)
-        return jim.likelihood.evaluate_every_frequency(point)
-
+    some = {name: x[pick] for name, x in samples.items()}
     try:
-        exact = np.asarray(jax.jit(lambda x: jax.lax.map(every_frequency, x))(points))
+        every = jax.jit(
+            lambda x: jax.lax.map(jim.likelihood.evaluate_every_frequency, x)
+        )
+        exact = np.asarray(every(_likelihood_points(jim, some)))
     except Exception as exc:  # noqa: BLE001 - output generation must not fail a run
-        logger.warning("Could not check the error of the frequency bins: %s", exc)
+        logger.warning("Could not check the likelihood of the samples: %s", exc)
         return {}
-    difference = np.abs(stored[pick] - exact)
-    largest = float(difference.max())
+    largest = float(np.abs(stored[pick] - exact).max())
     # A difference that is not a number has to give the warning too.
-    if not largest <= _BINNING_LIMIT:
+    if not largest <= _LARGEST_DIFFERENCE:
         logger.warning(
-            "The frequency bins are not accurate enough: for %d samples, the log likelihood "
-            "differs by up to %.3g from that on every frequency. Do not use these results. "
-            "Choose reference parameters closer to the best fit, or a smaller epsilon.",
+            "For %d samples, the log likelihood differs by up to %.3g from that of the portable "
+            "code on every frequency. Do not use these results.",
             count,
             largest,
         )
-    return {
-        "binning_checked_samples": count,
-        "binning_median_difference": float(np.median(difference)),
-        "binning_largest_difference": largest,
-    }
+    return {"checked_samples": count, "checked_largest_difference": largest}
 
 
 def _injection_truths_in_prior_space(

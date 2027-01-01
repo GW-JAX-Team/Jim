@@ -193,13 +193,18 @@ def test_the_corner_plot_is_written(tmp_path, names):
 class _Binned(ModeBinnedTransientLikelihoodFD):
     """A binned likelihood without data, with a known value on every frequency."""
 
-    def __init__(self, fails=False):
-        self._fails = fails
+    def __init__(self, fails=False, kernel_error=0.0, zero_below=-1.0):
+        self._fails, self._error, self._zero = fails, kernel_error, zero_below
 
     def evaluate_every_frequency(self, params):
         if self._fails:
             raise RuntimeError("no memory")
-        return -params["doubled"]
+        value = -params["doubled"]
+        return jnp.where(params["doubled"] < 2 * self._zero, -jnp.inf, value)
+
+    def evaluate_samples_every_frequency(self, samples):
+        """Stand for the compiled kernel."""
+        return np.asarray(self.evaluate_every_frequency(samples)) + self._error
 
 
 class _Double:
@@ -210,14 +215,15 @@ class _Double:
 
 
 def _write(tmp_path, error, likelihood, count=1000):
-    """Write the outputs of a run with one parameter, whose binned values have the given errors."""
-    x = np.linspace(0.0, 1.0, count)
+    """Return the outputs of a run with one parameter, whose binned values have the given errors."""
+    x = (np.arange(count) + 0.5) / count
+    error = error(x) if callable(error) else error
     jim = SimpleNamespace(
         likelihood=likelihood,
         likelihood_transforms=[_Double()],
         prior_parameter_names=("x",),
         get_samples=lambda n_samples: {"x": x, "log_likelihood": -2 * x + error},
-        get_diagnostics=lambda: {"log_Z": jnp.asarray(1.5)},
+        get_diagnostics=lambda: {"log_Z": jnp.asarray(1.5), "ess": 800.0},
     )
     output = SimpleNamespace(
         dir=tmp_path / "run", overwrite=False, n_samples=0, save_corner=False
@@ -228,39 +234,76 @@ def _write(tmp_path, error, likelihood, count=1000):
         model_dump=lambda **options: {},
     )
     write_outputs(jim, cfg)
-    return json.loads((tmp_path / "run" / "diagnostics.json").read_text())
+    found = json.loads((tmp_path / "run" / "diagnostics.json").read_text())
+    return found, dict(np.load(tmp_path / "run" / "samples.npz"))
 
 
-@pytest.mark.parametrize(
-    ("error", "warned"), [(0.49, False), (-0.49, False), (0.51, True), (-0.51, True)]
-)
-def test_the_error_of_the_bins_is_reported(tmp_path, caplog, error, warned):
-    """A difference above 0.5 from the likelihood on every frequency gives a warning."""
-    found = _write(tmp_path, error, _Binned())
-    assert found["log_Z"] == 1.5
-    assert found["binning_checked_samples"] == 256
-    np.testing.assert_allclose(found["binning_largest_difference"], abs(error))
-    np.testing.assert_allclose(found["binning_median_difference"], abs(error))
+def test_samples_are_corrected_for_the_error_of_the_bins(tmp_path, caplog):
+    """A known error turns a uniform density into exp(-x), with a known mean, evidence and efficiency."""
+    found, samples = _write(tmp_path, lambda x: x, _Binned())
+    decay = 1 - np.exp(-1)
+    np.testing.assert_allclose(samples["x"].mean(), 1 - np.exp(-1) / decay, atol=1e-3)
+    np.testing.assert_allclose(samples["log_likelihood"], -2 * samples["x"])
+    np.testing.assert_allclose(found["binning_log_Z_change"], np.log(decay), atol=1e-5)
+    np.testing.assert_allclose(found["log_Z"], 1.5 + np.log(decay), atol=1e-5)
+    efficiency = 2 * decay**2 / (1 - np.exp(-2))
+    np.testing.assert_allclose(found["binning_efficiency"], efficiency, atol=1e-5)
+    np.testing.assert_allclose(found["ess"], 800 * efficiency, atol=1e-2)
+    np.testing.assert_allclose(found["binning_largest_difference"], 1.0, atol=1e-3)
+    np.testing.assert_allclose(found["binning_median_difference"], 0.5, atol=1e-3)
+    assert "Do not use" not in caplog.text
+
+
+def test_an_equal_error_keeps_every_sample(tmp_path):
+    found, samples = _write(tmp_path, 0.3, _Binned(), count=10)
+    np.testing.assert_allclose(found["binning_efficiency"], 1.0)
+    np.testing.assert_allclose(found["log_Z"], 1.2)
+    np.testing.assert_allclose(np.sort(samples["x"]), (np.arange(10) + 0.5) / 10)
+    assert found["checked_samples"] == 10
+
+
+@pytest.mark.parametrize(("slope", "warned"), [(4.0, False), (6.0, True)])
+def test_a_low_efficiency_gives_a_warning(tmp_path, caplog, slope, warned):
+    """The efficiency for an error of slope s is 2 tanh(s / 2) / s."""
+    found, _ = _write(tmp_path, lambda x: slope * x, _Binned())
+    expected = 2 * np.tanh(slope / 2) / slope
+    np.testing.assert_allclose(found["binning_efficiency"], expected, atol=1e-4)
     assert ("not accurate enough" in caplog.text) == warned
 
 
-def test_a_value_that_is_not_a_number_gives_the_warning(tmp_path, caplog):
-    _write(tmp_path, np.nan, _Binned())
-    assert "not accurate enough" in caplog.text
+def test_samples_without_likelihood_on_every_frequency_are_dropped(tmp_path, caplog):
+    found, samples = _write(tmp_path, 0.0, _Binned(zero_below=0.25))
+    assert samples["x"].min() > 0.25
+    assert np.isfinite(samples["log_likelihood"]).all()
+    np.testing.assert_allclose(found["binning_efficiency"], 0.75)
+    np.testing.assert_allclose(found["log_Z"], 1.5 + np.log(0.75))
+    assert found["checked_largest_difference"] == 0.0
+    assert "Do not use" not in caplog.text
 
 
-def test_the_check_of_the_bins_cannot_fail_a_run(tmp_path, caplog):
-    found = _write(tmp_path, 0.0, _Binned(fails=True))
-    assert found["log_Z"] == 1.5
-    assert "binning_largest_difference" not in found
-    assert "Could not check the error of the frequency bins: no memory" in caplog.text
+@pytest.mark.parametrize("error", [np.nan, np.inf])
+def test_values_that_are_not_numbers_are_not_used(tmp_path, caplog, error):
+    found, samples = _write(tmp_path, 0.0, _Binned(kernel_error=error))
+    assert "is not a number for some samples" in caplog.text
+    assert "binning_efficiency" not in found and found["log_Z"] == 1.5
+    np.testing.assert_allclose(samples["x"], (np.arange(1000) + 0.5) / 1000)
 
 
-def test_a_short_run_checks_all_its_samples(tmp_path):
-    found = _write(tmp_path, 0.1, _Binned(), count=10)
-    assert found["binning_checked_samples"] == 10
+def test_the_correction_cannot_fail_a_run(tmp_path, caplog):
+    found, samples = _write(tmp_path, 0.0, _Binned(fails=True))
+    assert found["log_Z"] == 1.5 and len(samples["x"]) == 1000
+    assert "Could not correct the error of the frequency bins: no memory" in caplog.text
+    assert "Could not check the likelihood of the samples: no memory" in caplog.text
 
 
-def test_other_likelihoods_have_no_check_of_the_bins(tmp_path):
-    found = _write(tmp_path, 9.0, SimpleNamespace())
-    assert not [name for name in found if name.startswith("binning")]
+@pytest.mark.parametrize(("error", "warned"), [(0.49, False), (-0.51, True)])
+def test_the_kernel_is_compared_with_the_portable_code(tmp_path, caplog, error, warned):
+    found, _ = _write(tmp_path, 0.0, _Binned(kernel_error=error))
+    assert found["checked_samples"] == 256
+    np.testing.assert_allclose(found["checked_largest_difference"], abs(error))
+    assert ("portable code" in caplog.text) == warned
+
+
+def test_other_likelihoods_are_not_corrected(tmp_path):
+    found, _ = _write(tmp_path, 9.0, SimpleNamespace())
+    assert not [name for name in found if name.startswith(("binning", "checked"))]

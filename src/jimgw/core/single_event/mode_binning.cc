@@ -106,7 +106,8 @@ void evaluate(const double* points, int count, const Grid& grid, int edges, cons
   // The largest value skips one that is not a number, so look for it in the harmonics.
   V check = constant;
   for (int m = 1; m < 5; ++m) check += harmonic[m].re + harmonic[m].im;
-  const V good = lanes::pick(lanes::abs(check) < INFINITY, result, all(NAN));
+  const V finite = lanes::pick(lanes::abs(check) < INFINITY, result, all(NAN));
+  const V good = lanes::pick(source.refused, all(-INFINITY), finite);
   for (int lane = 0; lane < count; ++lane) out[lane] = good[lane];
 }
 

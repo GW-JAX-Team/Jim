@@ -1,13 +1,22 @@
 """Prior validation for nested samplers with uniform unit-cube coordinates."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import jax
 import jax.numpy as jnp
 
 
-def validate_unit_cube_prior(n: int, log_prior_fn: Callable) -> None:
-    """Raise ValueError if log_prior_fn is not the normalized uniform on [0, 1]^n_dims."""
+def validate_unit_cube_prior(
+    n: int, log_prior_fn: Callable, periodic: Sequence[int] | None = None
+) -> None:
+    """Raise ValueError if log_prior_fn is not the normalized uniform on [0, 1]^n_dims.
+
+    Args:
+        n: Number of dimensions.
+        log_prior_fn: Log prior density of one point.
+        periodic: Dimensions that the sampler wraps. Their prior may also repeat
+            outside [0, 1], as that of an angle does.
+    """
     # Use interior points only (avoid 0.0 and 1.0 boundaries)
     diag_vs = jnp.linspace(0.0 + 1e-3, 1.0 - 1e-3, 5)
     diag_pts = jnp.stack([jnp.full(n, v) for v in diag_vs])
@@ -30,7 +39,9 @@ def validate_unit_cube_prior(n: int, log_prior_fn: Callable) -> None:
         raise ValueError(
             "log_prior_fn must return 0.0 for all points in [0, 1]^n_dims. "
         )
-    if not jnp.all(jnp.isnan(lp_out) | jnp.isneginf(lp_out)):
+    wraps = jnp.zeros(n, dtype=bool).at[jnp.array(periodic or [], dtype=int)].set(True)
+    repeats = jnp.tile(wraps, 2) & jnp.isclose(lp_out, 0.0)
+    if not jnp.all(jnp.isnan(lp_out) | jnp.isneginf(lp_out) | repeats):
         raise ValueError(
             "log_prior_fn must return -inf for all points outside [0, 1]^n_dims. "
         )

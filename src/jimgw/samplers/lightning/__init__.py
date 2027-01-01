@@ -46,7 +46,7 @@ class LightningSampler(Sampler):
         if periodic is not None and not isinstance(periodic, list):
             raise ValueError("Lightning expects a list of periodic unit-cube indices")
         self._stepper = to_unit_cube_stepper(periodic, n_dims) if periodic else None
-        validate_unit_cube_prior(n_dims, log_prior_fn)
+        validate_unit_cube_prior(n_dims, log_prior_fn, periodic)
 
     @property
     def sampler_name(self) -> str:

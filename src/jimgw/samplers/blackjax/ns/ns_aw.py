@@ -84,7 +84,7 @@ class BlackJAXNSAWSampler(Sampler):
             config=config,
         )
         self._stepper_fn = to_unit_cube_stepper(periodic, n_dims)
-        validate_unit_cube_prior(n_dims, log_prior_fn)
+        validate_unit_cube_prior(n_dims, log_prior_fn, periodic)
 
     @property
     def sampler_name(self) -> str:

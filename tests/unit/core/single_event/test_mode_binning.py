@@ -412,18 +412,13 @@ def test_compiled_kernel_matches_the_portable_code(network, averaged, fixed):
     single = compiled.evaluate({k: v[3] for k, v in points.items()})
     # The points of a batch share the nodes of the interpolation, so this is not exact.
     np.testing.assert_allclose(single, found[3], rtol=0.0, atol=1e-4)
-    # Both versions also agree on every frequency, where the value is not that of the bins.
-    expected, found = (
+    # Both versions also agree on every frequency, and more closely than the values of the bins do.
+    exact, without_bins = (
         x.evaluate_samples_every_frequency(points) for x in (portable, compiled)
     )
-    assert expected[7] == -np.inf and found[7] == -np.inf
-    np.testing.assert_allclose(found[good], expected[good], rtol=0.0, atol=1e-3)
-    assert (
-        np.abs(
-            found[good] - np.asarray(jax.vmap(compiled.evaluate)(points))[good]
-        ).max()
-        > 2e-3
-    )
+    assert exact[7] == -np.inf and without_bins[7] == -np.inf
+    np.testing.assert_allclose(without_bins[good], exact[good], rtol=0.0, atol=3e-4)
+    assert np.abs(found[good] - exact[good]).max() > 1e-3
 
 
 def test_compiled_kernel_needs_a_cpu_and_double_precision(noise, monkeypatch):

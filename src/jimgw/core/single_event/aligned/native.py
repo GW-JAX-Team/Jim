@@ -14,6 +14,7 @@ from jimgw.core.constants import C_SI, EARTH_ROTATION_RATE
 
 from .. import fused
 from . import coordinates, likelihood, proposals
+from .limits import check_widths
 
 
 class Kernels(NamedTuple):
@@ -1437,6 +1438,9 @@ def prepare_walk(
     if tables is None and (not fast or references is not None or not banded):
         raise ValueError("Compact summaries require a banded fast walk")
     sigmas = base.model.band.sigmas
+    if fast:
+        # The tables and the prepared inputs do not pass through fast_prior.
+        check_widths(np.asarray(sigmas))
     if type(speculative) is not bool:
         raise TypeError("Expected boolean speculative walk flag")
     if type(banded) is not bool:

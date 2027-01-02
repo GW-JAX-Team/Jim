@@ -4,7 +4,7 @@ from itertools import pairwise
 
 import numpy as np
 
-from jimgw.core.single_event.aligned.limits import WIDTH_RANGE, widths_in_range
+from jimgw.core.single_event.aligned.limits import check_widths
 
 
 def _prior(nodes, size, sigma):
@@ -68,11 +68,7 @@ def fast_prior(band):
         or sigmas.shape != (20 * sites,)
     ):
         raise ValueError("Fast walks require ten-node banded tables")
-    if not widths_in_range(sigmas):
-        low, high = WIDTH_RANGE
-        raise ValueError(
-            f"Fast walks require calibration standard deviations from {low:g} to {high:g}"
-        )
+    check_widths(sigmas)
     metadata = []
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         for pair in sigmas.reshape(sites, 2, 10):

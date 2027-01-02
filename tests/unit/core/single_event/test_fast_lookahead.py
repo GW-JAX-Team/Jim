@@ -77,7 +77,7 @@ def test_candidate_dispatch(monkeypatch, kind):
         "f_ref": 20.0,
         "df": 0.25,
     }
-    band = SimpleNamespace(sigmas=None)
+    band = SimpleNamespace(sigmas=np.full(40, 0.1))
     model = SimpleNamespace(band=band, settings=settings)
     chart = SimpleNamespace(model=model, shift=native.proposals.ChirpShift(1.0, 20.0))
     lib = SimpleNamespace()
@@ -102,6 +102,45 @@ def test_candidate_dispatch(monkeypatch, kind):
     settings["lambda_max"] = 5000.0
     with pytest.raises(ValueError, match="lookahead"):
         native.prepare_walk(*args, **options, speculative=True)
+
+
+@pytest.mark.parametrize("kind", ["walk", "stage"])
+@pytest.mark.parametrize("given", ["nothing", "tables", "prepared inputs"])
+@pytest.mark.parametrize("width", [0.1, 1e-9, 0.0, 1.01e3, np.nan])
+def test_fast_walk_checks_the_widths_of_each_input(monkeypatch, kind, given, width):
+    """A width outside the range is refused, also if the caller has the tables or the packed inputs."""
+    settings = {"detectors": ["H1", "L1"], "lambda_max": None}
+    settings |= {"waveform": "IMRPhenomD", "phase_c": 0.0, "f_ref": 20.0, "df": 0.25}
+    sigmas = np.full(40, 0.1)
+    sigmas[7] = width
+    f = np.geomspace(20.0, 1024.0, 64)
+    band = SimpleNamespace(grid=f, basis=(np.ones((64, 10)),) * 2, sigmas=sigmas)
+    model = SimpleNamespace(band=band, settings=settings)
+    chart = SimpleNamespace(model=model, shift=native.proposals.ChirpShift(1.0, 20.0))
+    monkeypatch.setattr(native.fused, "registered_library", lambda _: object())
+    monkeypatch.setattr(native, "_configuration", lambda *args, **options: None)
+    monkeypatch.setattr(native, "_fast_pack", lambda *args: (None, None))
+    options = {}
+    if given == "tables":
+        # Without data, all products of the calibration columns are zero.
+        columns = 11 * 12 // 2
+        table = (np.zeros((64, 11)), np.zeros((64, columns)), np.zeros((64, columns)))
+        options = {"references": (), "tables": [table] * 2}
+    if given == "prepared inputs":
+        options = {"_walk_inputs": lambda *args: (None, None, np.zeros((2, 20, 10)))}
+
+    def prepare():
+        target = f"aligned_{kind}_cuda_fast_1"
+        bounds = [(0, 1)] * 10
+        return native.prepare_walk(
+            target, 112, chart, bounds, f, banded=True, fast_meta=(), **options
+        )
+
+    if width == 0.1:
+        assert prepare().stride == 1
+    else:
+        with pytest.raises(ValueError, match="standard deviations from 1e-05 to 1000"):
+            prepare()
 
 
 @pytest.mark.parametrize(

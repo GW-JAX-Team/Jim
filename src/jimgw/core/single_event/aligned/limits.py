@@ -46,7 +46,24 @@ def check_schedule(
 def widths_in_range(widths: np.ndarray) -> bool:
     """Whether the fast walk supports all calibration widths, allowing for limits in single precision."""
     low, high = WIDTH_RANGE
-    return bool(np.all((widths >= low * (1 - 1e-7)) & (widths <= high * (1 + 1e-7))))
+    inside = (widths >= low * (1 - 1e-7)) & (widths <= high * (1 + 1e-7))
+    return bool(np.size(inside) > 0 and np.all(inside))
+
+
+def check_widths(widths: np.ndarray) -> None:
+    """Refuse calibration widths that the fast walk does not support.
+
+    Args:
+        widths: Standard deviations at the calibration nodes of all detectors.
+
+    Raises:
+        ValueError: If there is no width, or if a width is outside the supported range.
+    """
+    if not widths_in_range(widths):
+        low, high = WIDTH_RANGE
+        raise ValueError(
+            f"Fast walks require calibration standard deviations from {low:g} to {high:g}"
+        )
 
 
 def has_single_precision_interior(low: float, high: float) -> bool:

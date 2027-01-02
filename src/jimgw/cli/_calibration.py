@@ -37,7 +37,8 @@ def read_envelope(
         deviations ``sigma_A`` and ``sigma_phi``.
 
     Raises:
-        ValueError: If the file is malformed or does not cover the analysis band.
+        ValueError: If the file is malformed, does not cover the analysis band, or has
+            an amplitude that is not positive or a negative width after interpolation.
     """
     from scipy.interpolate import InterpolatedUnivariateSpline
 
@@ -70,17 +71,20 @@ def read_envelope(
         raise ValueError(
             f"Calibration envelope {path} has an interpolated amplitude that is not positive"
         )
+    # The likelihood varies the amplitude after the mean correction.
+    sigma_A = at_nodes(np.abs(amp_high - amp_low) / 2) / (1 + mean)
+    sigma_phi = at_nodes(np.abs(phase_high - phase_low) / 2)
+    if min(sigma_A.min(), sigma_phi.min()) < -min_width:
+        raise ValueError(
+            f"Calibration envelope {path} has a negative interpolated width. "
+            "It needs more rows where its width changes quickly"
+        )
     return {
         "f": nodes,
         "mu_A": mean,
         "mu_phi": at_nodes(phase),
-        # The likelihood varies the amplitude after the mean correction.
-        "sigma_A": np.maximum(
-            at_nodes(np.abs(amp_high - amp_low) / 2) / (1 + mean), min_width
-        ),
-        "sigma_phi": np.maximum(
-            at_nodes(np.abs(phase_high - phase_low) / 2), min_width
-        ),
+        "sigma_A": np.maximum(sigma_A, min_width),
+        "sigma_phi": np.maximum(sigma_phi, min_width),
     }
 
 

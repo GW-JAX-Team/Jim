@@ -137,6 +137,19 @@ def test_zero_width_gets_the_floor(tmp_path):
     np.testing.assert_array_equal(prior["sigma_phi"], 1e-5)
 
 
+@pytest.mark.parametrize("quantity", ["amplitude", "phase"])
+def test_negative_interpolated_width(tmp_path, quantity):
+    """All widths in the file are positive, but the cubic between them is not."""
+    width = np.array([0.3, 0.001, 0.001, 0.001, 0.3, 0.3])
+    table = np.column_stack([np.geomspace(20, 896, 6), np.tile([1.0, 0] * 3, (6, 1))])
+    first = 3 if quantity == "amplitude" else 4
+    table[:, first] -= width
+    table[:, first + 2] += width
+    np.savetxt(tmp_path / "e.txt", table)
+    with pytest.raises(ValueError, match="negative interpolated width"):
+        read_envelope(tmp_path / "e.txt", 20, 896, "template", min_width=1e-5)
+
+
 @pytest.mark.parametrize("fault", ["columns", "order", "amplitude", "nan", "overshoot"])
 def test_bad_envelope(tmp_path, fault):
     path = tmp_path / "e.txt"

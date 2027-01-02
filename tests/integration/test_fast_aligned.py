@@ -688,12 +688,11 @@ def test_fast_three_site_prior():
     b = native._fast_pack(tables[0], summaries[0], settings)
     for new, old in zip(a, b, strict=True):
         np.testing.assert_array_equal(new, old)
-    for sigmas in (
-        band.sigmas[:-1],
-        band.sigmas.at[20].set(0),
-        band.sigmas.at[-1].set(np.nan),
-    ):
-        with pytest.raises(ValueError, match="ten-node"):
+    with pytest.raises(ValueError, match="ten-node"):
+        local_spline.fast_prior(band._replace(sigmas=band.sigmas[:-1]))
+    for width in (0, np.nan):
+        with pytest.raises(ValueError, match="standard deviations from"):
+            sigmas = band.sigmas.at[20].set(width)
             local_spline.fast_prior(band._replace(sigmas=sigmas))
     with pytest.raises(ValueError, match="ten-node"):
         local_spline.fast_prior(

@@ -23,8 +23,10 @@ from jimgw.cli._calibration import (
 )
 from jimgw.cli._config import FileDataConfig, GWOSCDataConfig, LightningSamplerType
 from jimgw.core.single_event.aligned.limits import (
+    WIDTH_RANGE,
     check_schedule,
     has_single_precision_interior,
+    widths_in_range,
 )
 from jimgw.core.single_event.detector import native_detector_names
 
@@ -32,9 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 # The native walk needs positive calibration widths. This one has no visible effect.
-_IDENTITY_WIDTH = 1e-5
-# Far outside this range the single-precision determinant is not finite on CUDA.
-_WIDTH_RANGE = (_IDENTITY_WIDTH, 1e3)
+_IDENTITY_WIDTH = WIDTH_RANGE[0]
 
 
 class _Section(BaseModel):
@@ -430,9 +430,8 @@ def prepare(cfg: AlignedConfig, base: Path):
             raise ValueError(
                 f"{d} calibration arrays must each have ten floating-point entries"
             )
-        low, high = _WIDTH_RANGE
-        widths = (cal[d]["sigma_A"], cal[d]["sigma_phi"])
-        if not all(((w >= low) & (w <= high)).all() for w in widths):
+        if not all(widths_in_range(cal[d][key]) for key in ("sigma_A", "sigma_phi")):
+            low, high = WIDTH_RANGE
             raise ValueError(
                 f"{d} calibration standard deviations must be from {low:g} to {high:g}"
             )

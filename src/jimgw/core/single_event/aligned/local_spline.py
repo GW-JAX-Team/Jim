@@ -4,6 +4,8 @@ from itertools import pairwise
 
 import numpy as np
 
+from jimgw.core.single_event.aligned.limits import WIDTH_RANGE, widths_in_range
+
 
 def _prior(nodes, size, sigma):
     from scipy.interpolate import BSpline
@@ -64,10 +66,13 @@ def fast_prior(band):
         sites not in (2, 3)
         or any(b.shape != (len(band.grid), 10) for b in band.basis)
         or sigmas.shape != (20 * sites,)
-        or not np.isfinite(sigmas).all()
-        or np.any(sigmas <= 0)
     ):
         raise ValueError("Fast walks require ten-node banded tables")
+    if not widths_in_range(sigmas):
+        low, high = WIDTH_RANGE
+        raise ValueError(
+            f"Fast walks require calibration standard deviations from {low:g} to {high:g}"
+        )
     metadata = []
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         for pair in sigmas.reshape(sites, 2, 10):

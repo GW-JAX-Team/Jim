@@ -1,10 +1,13 @@
 """Small aligned-likelihood checks with no catalogue files."""
 
+from types import SimpleNamespace
+
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from jimgw.core.single_event.aligned import binning, likelihood, proposals
+from jimgw.core.single_event.aligned.local_spline import fast_prior
 
 pytest.importorskip(
     "ripplegw.waveforms.cbc.aligned",
@@ -98,3 +101,32 @@ def test_calibration_integral(snr, width, errors):
     expected = top + np.log(np.exp(logs - top).sum() * 0.025**2 / (2 * np.pi))
     assert result.valid
     np.testing.assert_allclose(result.value, expected, rtol=0, atol=0.2)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    ("width", "accepted"),
+    [
+        (1e-5, True),
+        (0.1, True),
+        (1e3, True),
+        (0.0, False),
+        (1e-9, False),
+        (9.9e-6, False),
+        (1.01e3, False),
+        (np.inf, False),
+        (np.nan, False),
+    ],
+)
+def test_fast_walk_width_range(dtype, width, accepted):
+    """The prior of the fast walk refuses widths that single precision cannot hold on CUDA."""
+    sigmas = np.full(40, 0.1, dtype=dtype)
+    sigmas[7] = width
+    band = SimpleNamespace(
+        grid=np.ones(12), basis=(np.ones((12, 10)),) * 2, sigmas=sigmas
+    )
+    if accepted:
+        assert np.isfinite(fast_prior(band)).all()
+    else:
+        with pytest.raises(ValueError, match="standard deviations from 1e-05 to 1000"):
+            fast_prior(band)

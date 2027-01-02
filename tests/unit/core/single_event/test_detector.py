@@ -1553,18 +1553,25 @@ class TestET:
                 f"{ifo.name}: arm opening angle is {np.degrees(delta):.4f}°, expected 60°"
             )
 
-    def test_arms_rotated_240_degrees_between_detectors(self):
-        """Consecutive sub-detectors have arm azimuths rotated by 240° (4π/3 rad)."""
-        rotation = (4 / 3) * np.pi
-        for i in range(2):
-            dx = self.ifos[i + 1].xarm_azimuth - self.ifos[i].xarm_azimuth
-            dy = self.ifos[i + 1].yarm_azimuth - self.ifos[i].yarm_azimuth
-            assert abs(dx - rotation) < 1e-10, (
-                f"ET{i + 1}→ET{i + 2} xarm rotation: {dx:.6f} rad, expected {rotation:.6f} rad"
-            )
-            assert abs(dy - rotation) < 1e-10, (
-                f"ET{i + 1}→ET{i + 2} yarm rotation: {dy:.6f} rad, expected {rotation:.6f} rad"
-            )
+    def test_arms_run_along_the_sides_at_their_corner(self):
+        """Each x arm points to the next detector, and each y arm to the one before."""
+        vertices = [np.asarray(ifo.vertex) for ifo in self.ifos]
+        for i, ifo in enumerate(self.ifos):
+            sides = [vertices[(i + step) % 3] - vertices[i] for step in (1, 2)]
+            x, y = (side / np.linalg.norm(side) for side in sides)
+            # An offset below 0.2 degrees remains, because north differs between the corners.
+            expected = (np.outer(x, x) - np.outer(y, y)) / 2
+            np.testing.assert_allclose(ifo.tensor, expected, atol=2e-3)
+            for arm, side in zip(ifo.arms, (x, y)):
+                assert np.asarray(arm) @ side > 1 - 1e-5
+
+    def test_arms_rotated_120_degrees_between_detectors(self):
+        """Consecutive sub-detectors have arm azimuths rotated by 120° (2π/3 rad)."""
+        rotation = (2 / 3) * np.pi
+        for first, second in zip(self.ifos, self.ifos[1:]):
+            dx = second.xarm_azimuth - first.xarm_azimuth
+            dy = second.yarm_azimuth - first.yarm_azimuth
+            np.testing.assert_allclose([dx, dy], rotation, rtol=0, atol=1e-10)
 
     def test_vertex_separations_match_arm_length(self):
         """

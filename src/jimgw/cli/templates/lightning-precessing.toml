@@ -1,0 +1,53 @@
+seed = 0
+
+[data]
+type = "gwosc"
+detectors = ["H1", "L1"]
+trigger_time = 1126259462.4
+duration = 4.0
+post_trigger_duration = 2.0
+psd_duration = 1024.0
+
+[waveform]
+approximant = "IMRPhenomPv2"
+f_ref = 20.0
+
+[prior]
+M_c     = { type = "uniform",   min = 10.0,  max = 80.0  }
+q       = { type = "uniform",   min = 0.125, max = 1.0   }
+# Illustrative independent component priors keep both spin magnitudes below one.
+s1_x    = { type = "uniform",   min = -0.5,  max = 0.5   }
+s1_y    = { type = "uniform",   min = -0.5,  max = 0.5   }
+s1_z    = { type = "uniform",   min = -0.5,  max = 0.5   }
+s2_x    = { type = "uniform",   min = -0.5,  max = 0.5   }
+s2_y    = { type = "uniform",   min = -0.5,  max = 0.5   }
+s2_z    = { type = "uniform",   min = -0.5,  max = 0.5   }
+iota    = { type = "sine" }
+d_L     = { type = "power_law", min = 1.0,   max = 2000.0, alpha = 2.0 }
+t_c     = { type = "uniform",   min = -0.1,  max = 0.1   }
+phase_c = { type = "uniform",   min = 0.0,   max = 6.283185307179586 }
+psi     = { type = "uniform",   min = 0.0,   max = 3.141592653589793 }
+ra      = { type = "uniform",   min = 0.0,   max = 6.283185307179586 }
+dec     = { type = "cosine" }
+
+[likelihood]
+f_min = 20.0
+f_max = 1024.0
+
+[sampling]
+detector_frame_time = false
+detector_frame_sky = false
+
+[sampler]
+type = "lightning"
+backend = "jax"
+n_live = 512
+n_delete = 128
+steps = 112
+chunk_size = 8
+max_iter = 1000
+dlogz = 0.1
+
+[output]
+dir = "output/precessing"
+save_corner = false

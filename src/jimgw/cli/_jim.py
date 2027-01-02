@@ -17,6 +17,8 @@ def _with_checkpoint(sampler_config, output_dir):
     checkpoint every ``_CLI_CHECKPOINT_INTERVAL`` seconds, writing to
     ``{output_dir}/checkpoint.pkl``.
     """
+    if sampler_config.type == "lightning":
+        return sampler_config
     explicitly_set = sampler_config.model_fields_set
     checkpointing_explicitly_disabled = (
         "checkpoint_dir" in explicitly_set and sampler_config.checkpoint_dir is None

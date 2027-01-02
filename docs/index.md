@@ -22,6 +22,7 @@ It pairs differentiable waveform models from [ripple](https://github.com/GW-JAX-
 
 - **[Installation](installation.md)** — How to install Jim
 - **[Quick Start](quickstart.md)** — Run your first analysis with `jim-run`
+- **[Fast aligned inference](tutorials/aligned_cli.md)** — Configure a staged analysis with `jim-run` and a TOML file
 - **[Tutorials](tutorials/index.md)** — Hands-on worked examples
 - **[Guides](guides/index.md)** — In-depth coverage of each module and the CLI config reference
 - **[How-to](how-to/index.md)** — Short recipes for specific tasks

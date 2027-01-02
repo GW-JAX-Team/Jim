@@ -1,46 +1,24 @@
-import logging
-from collections.abc import Callable
+"""Construct the configured waveform using ripple's registry."""
 
-from ripplegw.interfaces import Waveform
+import logging
+
+import ripplegw
+from ripplegw.interfaces import FrequencyDomainWaveform
 
 from jimgw.cli._config import WaveformConfig
-from jimgw.core.single_event.waveform import (
-    RippleIMRPhenomD,
-    RippleIMRPhenomD_NRTidalv2,
-    RippleIMRPhenomHM,
-    RippleIMRPhenomNSBH,
-    RippleIMRPhenomPv2,
-    RippleIMRPhenomPv2_NRTidalv2,
-    RippleIMRPhenomXAS,
-    RippleIMRPhenomXAS_NRTidalv3,
-    RippleIMRPhenomXHM,
-    RippleIMRPhenomXP,
-    RippleIMRPhenomXP_NRTidalv3,
-    RippleIMRPhenomXPHM,
-    RippleTaylorF2,
-)
 
 logger = logging.getLogger(__name__)
 
-_REGISTRY: dict[str, Callable[..., Waveform]] = {
-    "TaylorF2": RippleTaylorF2,
-    "IMRPhenomD": RippleIMRPhenomD,
-    "IMRPhenomD_NRTidalv2": RippleIMRPhenomD_NRTidalv2,
-    "IMRPhenomHM": RippleIMRPhenomHM,
-    "IMRPhenomNSBH": RippleIMRPhenomNSBH,
-    "IMRPhenomPv2": RippleIMRPhenomPv2,
-    "IMRPhenomPv2_NRTidalv2": RippleIMRPhenomPv2_NRTidalv2,
-    "IMRPhenomXAS": RippleIMRPhenomXAS,
-    "IMRPhenomXAS_NRTidalv3": RippleIMRPhenomXAS_NRTidalv3,
-    "IMRPhenomXHM": RippleIMRPhenomXHM,
-    "IMRPhenomXP": RippleIMRPhenomXP,
-    "IMRPhenomXP_NRTidalv3": RippleIMRPhenomXP_NRTidalv3,
-    "IMRPhenomXPHM": RippleIMRPhenomXPHM,
-}
 
-
-def build_waveform(cfg: WaveformConfig) -> Waveform:
-    """Instantiate the ripple waveform specified by *cfg*."""
-    waveform = _REGISTRY[cfg.approximant](f_ref=cfg.f_ref)
-    logger.info("Built waveform: %s(f_ref=%.1f)", type(waveform).__name__, cfg.f_ref)
-    return waveform
+def build_waveform(cfg: WaveformConfig) -> FrequencyDomainWaveform:
+    """Build the selected frequency-domain compact binary waveform."""
+    try:
+        model = ripplegw.waveform(cfg.approximant, f_ref=cfg.f_ref)
+        if not isinstance(model, FrequencyDomainWaveform):
+            raise TypeError("expected a frequency-domain waveform")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Cannot build waveform {cfg.approximant!r} with f_ref={cfg.f_ref}: {exc}"
+        ) from exc
+    logger.info("Built waveform: %s(f_ref=%.1f)", cfg.approximant, cfg.f_ref)
+    return model

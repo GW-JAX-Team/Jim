@@ -483,7 +483,9 @@ def test_injection_accepts_psd_files_for_ce():
 
 def test_response_options_need_a_next_generation_detector():
     # On H1/L1/V1 the keys would do nothing.
-    with pytest.raises(ValidationError, match="apply only to ET, ET_2L and CE"):
+    with pytest.raises(
+        ValidationError, match="require at least one of .*ET.*ET_2L.*CE"
+    ):
         InjectionDataConfig.model_validate(
             _injection_data(("H1",), earth_rotation=True)
         )

@@ -19,6 +19,7 @@ nav = [
         "tutorials/index.md",
         {"Getting Started" = "tutorials/getting_started.md"},
         {"GW150914 with CLI" = "tutorials/gw150914_cli.md"},
+        {"Fast aligned inference with the CLI" = "tutorials/aligned_cli.md"},
     ]},
     {"Guides" = [
         "guides/index.md",

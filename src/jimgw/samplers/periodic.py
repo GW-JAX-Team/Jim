@@ -76,12 +76,12 @@ def to_unit_cube_stepper(
     periodic_index: Optional[list[int]],
     n_dims: int,
 ) -> Callable:
-    """Stepper function for BlackJAX NS AW (unit-cube space).
+    """Stepper for unit-cube samplers.
 
     Signature: ``stepper_fn(position, direction, step_size) -> new_position``
 
     ``periodic_index`` is a list of dimension indices to wrap; bounds are implicit
-    because NS AW always operates in ``[0, 1]^n_dims``, so wrapping is always
+    because these samplers operate in ``[0, 1]^n_dims``, so wrapping is always
     ``mod(pos + step_size * dir, 1.0)``.
     """
     mask = jnp.zeros(n_dims, dtype=bool)

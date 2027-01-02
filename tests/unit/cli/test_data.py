@@ -18,11 +18,12 @@ from jimgw.cli._config import (
     InjectionDataConfig,
     WaveformConfig,
 )
-from jimgw.cli._data import build_data
-from jimgw.cli._utils import PRESET_DETECTOR_NAMES
+from jimgw.cli._data import build_data, build_detectors
 from jimgw.cli._waveform import build_waveform
 from jimgw.core.single_event.data import Data
 from jimgw.core.single_event.detector import (
+    DETECTOR_PRESETS,
+    DetectorPreset,
     GroundBased2G,
     default_asd_files,
     get_detector_preset,
@@ -178,7 +179,7 @@ def test_injection_squares_npz_asd_files(tmp_path, waveform, monkeypatch):
 
 
 def test_cli_detector_table_matches_the_presets():
-    assert PRESET_DETECTOR_NAMES == {
+    assert {k: v.names for k, v in DETECTOR_PRESETS.items()} == {
         name: tuple(ifo.name for ifo in (value if isinstance(value, list) else [value]))
         for name, value in get_detector_preset().items()
     }
@@ -370,3 +371,35 @@ def test_gwosc_data_carry_the_trigger_time(monkeypatch, post_trigger_duration):
         assert ifo.data.start_time == np.floor(requested_start * 4096.0) / 4096.0
         assert ifo.data.start_time != requested_start
         assert ifo.data.trigger_time != ifo.data.start_time + ifo.data.duration - 2.0
+
+
+def test_only_requested_detectors_are_built(monkeypatch):
+    def unused():
+        pytest.fail("Constructed a detector absent from the configuration")
+
+    monkeypatch.setitem(DETECTOR_PRESETS, "H1", DetectorPreset(unused, ("H1",)))
+    cfg = _injection_cfg(("V1", "ET_2L", "L1"))
+    assert [d.name for d in build_detectors(cfg)] == ["V1", "ET_Sar", "ET_EMR", "L1"]
+
+
+def test_new_detector_preset_and_stale_channel_mapping(monkeypatch):
+    from jimgw.core.single_event.detector import get_L1
+
+    monkeypatch.setitem(
+        DETECTOR_PRESETS, "ExampleSite", DetectorPreset(get_L1, ("L1",))
+    )
+    cfg = _injection_cfg(("ExampleSite",))
+    assert [d.name for d in build_detectors(cfg)] == ["L1"]
+    with pytest.raises(ValueError, match="Duplicate detector channel.*L1"):
+        _injection_cfg(("ExampleSite", "L1"))
+    monkeypatch.setitem(
+        DETECTOR_PRESETS, "ExampleSite", DetectorPreset(get_L1, ("H1",))
+    )
+    with pytest.raises(ValueError, match="H1.*L1"):
+        build_detectors(cfg)
+
+
+def test_empty_detector_preset(monkeypatch):
+    with pytest.raises(ValueError, match="at least one channel"):
+        monkeypatch.setitem(DETECTOR_PRESETS, "Empty", DetectorPreset(list, ()))
+        build_detectors(_injection_cfg(("Empty",)))

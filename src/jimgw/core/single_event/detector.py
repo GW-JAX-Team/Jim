@@ -1559,7 +1559,8 @@ def get_ET(
 
     # Navigation bearing (clockwise from North) corresponding to xarm_azimuth
     # (counter-clockwise from East): brng = pi/2 - azimuth.
-    # Both brng and the arm azimuths are incremented by 240° (4π/3) per vertex.
+    # From one vertex to the next, the triangle turns by 120° (2π/3) counter-clockwise. The arm
+    # azimuths grow by that angle, and the clockwise bearing by 240° (4π/3), which is the same turn.
     brng = jnp.pi / 2 - xarm_azimuth
 
     ifos = []
@@ -1591,9 +1592,9 @@ def get_ET(
             jnp.cos(d) - jnp.sin(phi1) * jnp.sin(phi2),
         )
         latitude = phi2
-        # Rotate arms and bearing for the next detector vertex (240°, i.e. 4π/3, per vertex)
-        xarm_azimuth += (4 / 3) * jnp.pi
-        yarm_azimuth += (4 / 3) * jnp.pi
+        # The same turn for the arms (counter-clockwise) and for the bearing (clockwise).
+        xarm_azimuth += (2 / 3) * jnp.pi
+        yarm_azimuth += (2 / 3) * jnp.pi
         brng += (4 / 3) * jnp.pi
     return ifos
 

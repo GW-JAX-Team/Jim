@@ -9,7 +9,7 @@
 `ET1` is at the Euregio Meuse-Rhine site (about 50.723 N, 5.921 E, at zero elevation), the point of `ET_EMR` below, with its x-arm at the azimuth of the Virgo x-arm.
 `ET2` and `ET3` are the other two corners of an equilateral triangle with 10 km sides.
 Each corner is found by moving 10 km from the previous one in the direction of its x-arm, along a great circle (haversine formula) on a sphere whose radius is the WGS-84 radius at that latitude.
-The arms are rotated by 240 degrees from one corner to the next.
+The arms are rotated by 120 degrees counter-clockwise from one corner to the next, so that they run along the two sides at each corner.
 
 ## Einstein Telescope (2 L-shaped detectors)
 
